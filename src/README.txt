@@ -1,10 +1,10 @@
-TOUCH POS FOR WINDOWS  (version 1.5.0)
+TOUCH POS FOR WINDOWS  (version 1.7.1)
 ======================================
 Needs nothing except Windows 10 or 11 (32-bit or 64-bit). Opens in its own window using the
 Microsoft Edge engine that is part of Windows. Works without internet (except downloading
 customer pictures from web addresses).
 
-INSTALL / UPDATE: run Setup-TouchPOS-1.5.0.cmd. Running Setup again offers update or uninstall.
+INSTALL / UPDATE: run Setup-TouchPOS-1.7.1.cmd. Running Setup again offers update or uninstall.
 Updating keeps all your data.
 
 SELLING PAGE
@@ -23,6 +23,41 @@ SCREEN
   the main action. The till locks after the idle time set in Settings: unlock with your PIN
   (no OK needed) or your QR / NFC credential. Forgot PIN emails an administrator, who can issue a
   temporary PIN (Staff and credentials > Temp PIN).
+
+NFC READERS AND TAGS
+  Touch POS keeps the NFC reader listening all the time; there is nothing to press before a tap.
+  It works with PC/SC readers (for example ACR122U) and with readers that type like a keyboard.
+  The NFC button at the top shows "NFC on" while listening and lets you choose the reader.
+  Admin > Settings > NFC, profiles and theme also chooses the reader.
+  Link a tag: open the customer's credential, press Read NFC tag, then tap the tag. The tag ID,
+  who linked it and when are saved and go into every backup. Read new NFC tag replaces it,
+  Unlink tag removes it. A tag can belong to one person only; you are asked before it moves.
+  Staff badges work the same way from Staff and credentials, and sign the staff member in.
+  On the selling page a tap adds that customer and opens their profile. An unknown tag asks
+  whether to link it to a customer or make a new customer.
+
+RESTRICTED PRODUCTS
+  Tick "Restricted" on a product, or tick whole categories in Settings. A customer who requires
+  supervision cannot buy them unless a supervisor enters the override code. Overrides are logged
+  in Settings (Override log).
+
+CUSTOMER PROFILES AND THE SECOND SCREEN
+  When a customer is scanned or tapped, their profile opens on the second screen if there is
+  one, otherwise in a pop-up on the till. With several people on one order, all of them are shown
+  side by side. Change this in Settings > Open customer profiles on.
+
+TECH THEME
+  Touch POS starts in the tech theme (dark, neon blue). Untick Settings > Tech theme for the
+  original look. The customer display follows the same choice.
+
+PICTURES ON RECEIPTS
+  PDF receipts show the customer's picture at the top, kept in proportion. Without a picture
+  the first letter of their name is shown instead.
+
+WHO CAN DO WHAT
+  Sales staff sign in, scan and tap customers, and link customer tags. Administrators also
+  manage staff and badges, mark products restricted, choose the NFC reader, back up and restore,
+  and see the override log.
 
 PRODUCTS: SELECTING SEVERAL AT ONCE
   Admin > Stock and forecast: tick products (or Select all) to Move selected to a category or
@@ -54,3 +89,33 @@ FILES
   By default files go to C:\ProgramData\TouchPOS\Files. Receipts are saved automatically.
 
 OVERRIDE CODE (2 to 8 digits): Settings. It also protects permanent deletion.
+
+NEW IN 1.7.0
+  Backups: the database is copied a few seconds after every change (Admin > Import and export
+  shows the last backup and lets you choose how many to keep). Full backup now also saves all
+  pictures and customer folders. Restore any backup from the same page; the data as it is now is
+  backed up first.
+  Customer folders: C:\ProgramData\TouchPOS\Files\Customers has a folder for each customer with
+  their profile picture and every PDF receipt. Open it from the customer's credential box.
+  Email: set up your mail server in Settings > Email (SMTP), then receipts are emailed as soon as
+  a sale is complete. The password is stored encrypted on this computer and never in backups.
+  Use port 587 with STARTTLS.
+  Holidays: UK bank holidays (choose your region) and your own holidays show on the calendar.
+  Tap one to say whether the shop is open or closed, then email all customers about a closure.
+  Staff tags: tap to sign in. A staff member can link their own customer profile and buy for
+  themselves, including changing the price on their own purchase. Administrators can change any
+  price. Receipts show the normal price and who changed it. A staff tag tap also authorises an
+  override.
+  Unknown tags can be linked to a customer, a staff member, or a new customer.
+  Pick customer lists everyone A to Z, with supervision and 8 ring badges.
+  Customer display: whole pictures (never cropped), each customer's items under their card, and
+  tap a picture for the full profile.
+  Audit log (Admin > Audit log): who did what and when, who authorised it, before and after.
+  Search, filter, export to CSV, and check the log has not been altered.
+
+NEW IN 1.7.1
+  Receipt history shows whether each receipt was emailed, with Retry or Resend.
+  Customer folders have a Send button for each receipt.
+  A closed holiday on the calendar offers Notify customers of closure.
+  Change order amount: a new total or a percentage discount for the lines you may change.
+  Changing the opening rules lists any holidays they would open on, to decide.

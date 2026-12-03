@@ -32,6 +32,7 @@ Written 2026-11-26 from the code of version 1.3.0, because the original chat was
 - Stock forecast based on opening hours and an opening calendar.
 - Stock alert emails to the manager.
 - Deleted products move to Historic products and stay on past receipts.
+- Restricted products and categories: customers who require supervision cannot buy them without the override code, and every override is logged.
 - Select several products at once (one by one or select all) to move them to a category or delete them. In Historic products, select several to restore them or delete them forever with one override code.
 
 ## Sales, receipts and reports
@@ -59,3 +60,23 @@ Written 2026-11-26 from the code of version 1.3.0, because the original chat was
 - Runs offline in its own window using the Edge engine built into Windows (Chrome as a fallback). Works on 32-bit and 64-bit Windows 10 and 11.
 - Installer for all users: program in Program Files\Touch POS, shared data in ProgramData\TouchPOS, desktop and Start menu shortcuts (normal, kiosk, Fetch Pictures, Uninstall), and an entry in Settings, Apps.
 - Running setup again offers update (keeps data) or uninstall.
+
+## NFC, profiles and theme (1.6.0)
+- The NFC reader listens all the time (PC/SC readers through the helper, and keyboard-style readers). Choose the reader in Settings or from the NFC button. The same tag read twice within 1.5 seconds counts once, and the reader reconnects by itself.
+- Read NFC tag in a customer's or staff member's credential links the tag ID (uppercase hex), with who linked it and when, and a tag history. One tag per person; moving it asks first. Unlink and replace are there too. Tags are stored in the database and included in backups.
+- Tap a customer's tag on the selling page to add them and open their profile. An unknown tag offers to link it or make a new customer. Staff badges sign in.
+- Profiles open on the second screen when there is one, otherwise in a pop-up; several customers show side by side.
+- Tech theme by default (monospace tag IDs, green NFC indicator), with the original look one tick away in Settings; the customer display follows it.
+- PDF receipts show the customer's picture in the header, in proportion, or their initial when there is none.
+- Roles: sales staff link customer tags; reader choice, restricted products, staff badges, backups and the override log are for administrators.
+
+## Backups, email, holidays, staff tags and audit (1.7.0)
+- Automatic database backup a few seconds after every change, with a chosen number kept; full backups include pictures and customer folders; restore from Import and export, with a safety backup first.
+- A folder per customer (Files\Customers\Name (ID)) with profile picture and all PDF receipts; folders follow name changes.
+- SMTP settings with a test email; receipts emailed automatically after a sale; send and resend with recipient check; status kept on each sale and in the audit log.
+- UK bank holidays by region (England and Wales, Scotland, Northern Ireland) plus custom holidays, marked on the calendar, each decided open or closed; closure email to all customers with progress and a duplicate-send check.
+- Staff tags: sign in or switch user, buy for themselves through a linked customer profile, authorise overrides by tap. Staff can change prices on their own purchases, administrators on any; receipts show the normal price, the new price and who changed it.
+- Unknown tags: link to a customer, a staff member (administrators) or a new customer.
+- A to Z customer picker with search and badges (supervision, 8 ring qualified, tag, staff).
+- Customer display: uncropped pictures sized by the number of customers, items under each card, unassigned items, full profile on tap.
+- Audit log: user name, ID, role, sign-in method, authoriser, before and after; filters, CSV export, hash-chain check; kept in the database and its backups.

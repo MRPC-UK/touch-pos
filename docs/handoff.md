@@ -1,9 +1,9 @@
 # Touch POS handoff
 
 ## Status (2026-11-26)
-- Project imported from DJ's export file Downloads\TouchPOS-Project.txt (Touch POS version 1.3.0, exported 2026-11-26).
+- Project imported from the owner's export file TouchPOS-Project.txt (Touch POS version 1.3.0, exported 2026-11-26).
 - The export was split into its original files under src\. All 9 files came out with the exact line counts the export lists, with Windows line endings.
-- Git repo set up, private on GitHub at djreel2014-oss/touch-pos. Versions continue from 1.3.0 (DJ's choice), so the first tag is v1.3.0.
+- Git repo set up, private on GitHub. Versions continue from 1.3.0 (the owner's choice), so the first tag is v1.3.0.
 - Libraries added 2026-11-26 from jsDelivr: qrcode-generator 1.4.4, JSZip 3.10.1, pdf-lib 1.17.1. They are committed so the repo runs as is. The original versions were not recorded; the methods the app calls all exist in these.
 
 ## What Touch POS is
@@ -26,13 +26,13 @@ Main features: selling page with custom product layouts per staff member, severa
 - src\icon.ico recreated from the club logo picture built into index.html (220 by 220, PNG inside an icon file).
 - tools\Build-Setup.ps1 rebuilds the installer as dist\Setup-TouchPOS-<version>.cmd (version read from $ver in installer_exe.ps1, so older installers are kept; every file in src goes in except installer_exe.ps1 and src\Data): a cmd header that runs installer_exe.ps1, then a base64 zip of the program files, the layout installer_exe.ps1 expects. Checked by unpacking it: all 12 files match src exactly, and the installer script has no parse errors.
 - Loaded the app in hidden Edge: no page errors, it opens on the Set up your till screen.
-- Not done: no real install and no window test yet. DJ is testing.
+- Not done: no real install and no window test yet. The owner is testing.
 - The exe wrapper from the original chat is not in the export; the installer is now a .cmd and the readme says so.
-- DJ installed 1.3.0 at 12:32 on 2026-11-26 (Program Files\Touch POS, data in ProgramData\TouchPOS).
+- 1.3.0 was installed for testing on 2026-11-26 (Program Files\Touch POS, data in ProgramData\TouchPOS).
 - docs\features.md lists every feature, as the summary of all requests, worked out from the code.
 
 ## Version 1.4.0: SQLite customer database (2026-11-26)
-DJ reported the database import not working. Tested in hidden Edge: CSV and JSON parsing worked, but the page kept everything in browser storage, which refused about 8 MB (QuotaExceededError). Customers with pictures overflowed it, and saves failed silently, so data was lost on restart. Pictures from sites without CORS headers were also blocked.
+The owner reported the database import not working. Tested in hidden Edge: CSV and JSON parsing worked, but the page kept everything in browser storage, which refused about 8 MB (QuotaExceededError). Customers with pictures overflowed it, and saves failed silently, so data was lost on restart. Pictures from sites without CORS headers were also blocked.
 
 The fix keeps the project's languages (JavaScript and PowerShell):
 - touchpos-helper.ps1 runs hidden on 127.0.0.1 port 47615. It uses winsqlite3.dll, the SQLite built into Windows 10 and 11 (both System32 and SysWOW64), through P/Invoke, so nothing is installed.
@@ -54,27 +54,53 @@ Not tested: a real window, a real install over 1.3.0, and NVDA. Saves are synchr
 - index.html defines the function autoBackup twice (around lines 747 and 1089). The second one wins and is the newer version using saveBlob, so the first is dead code.
 
 ## Next
-- DJ tests 1.5.0: run dist\Setup-TouchPOS-1.5.0.cmd to update, then import the club list. Check that the 30 members marked as requiring supervision (probationary, no Shoot unaccompanied sign-off) is right.
+- The owner tests 1.5.0: run dist\Setup-TouchPOS-1.5.0.cmd to update, then import the club list. Check that the 30 members marked as requiring supervision (probationary, no Shoot unaccompanied sign-off) is right.
 - v1.4.1 committed and pushed 2026-11-26 (1.4.0 was never committed on its own) (v1.3.1 for the icon and installer builder was never committed; it is included in 1.4.0).
 
+## Version 1.6.0: NFC, restricted products, profiles, theme (2026-12-03)
+The owner pasted a feature list (it was cut off partway through item 6, sign-in; the theme item was named in its opening line).
+- Helper: NfcWatch C# class (winscard.dll, built into Windows) runs on a background thread. It lists PC/SC readers, watches the chosen one with SCardGetStatusChange, reads the UID with the GET DATA command FF CA 00 00 00 once per tap, ignores the same UID within 1.5 s, and reconnects after errors. With no reader, the smart card service is not running and the state says No NFC reader connected. Endpoint /nfc?since=&r= returns state, readers and new taps and sets the reader. /display opens the customer display window on the chosen monitor (fallback when the page's pop-up is blocked).
+- Database: customers table gets nfc_uid, nfc_by and nfc_at columns (added automatically to existing databases) plus an index. The same data is in the customer JSON, so full backups, customer ZIPs and restores carry it. Staff badges live in the staff list (kv u), also in backups.
+- App: polls /nfc every 300 ms. Keyboard-style readers are recognised by typing speed (under 35 ms a character) so typed PINs are not taken as tags. nfcTap: capture mode, then staff badge (signs in), then customer (found: adds to the order and opens the profile), else the unknown-tag dialog (link to a customer or new customer). nfcBox in both credential windows: Read NFC tag (30 s timeout with Try again), Read new NFC tag, Unlink tag, tag history.
+- Restricted: product tick box (p.restr) and restricted categories (S.set.rcats). Blocked in roomKey, add, setQty, the product card and at checkout (doSale lists the blocked items). Overrides are logged in S.set.ovLog (last 500), shown in Settings.
+- Profiles: Settings choice S.set.profTo (auto, second, main, off). Auto uses the second screen if a display monitor is set or screen.isExtended, else a pop-up. The display window now follows everyone on the order and shows a grid when there are several.
+- Theme: S.set.theme 'tech' adds class tech to body (CSS variables).
+- Fixed on the way: the later found() overrode the one that adds people to the order, so scanning a second credential replaced the customer instead of adding them.
+- Tested in hidden Edge against a test helper on port 47698: unknown tag, link, profile pop-up, restricted card and add, debounce, move with question, capture and reopen, staff badge sign-in, checkout blocked, backup contents, grid, theme, keyboard reader, database column. Not tested: a real NFC reader, the real second monitor.
+- The owner then gave the full feature file. Added from it: customer picture in the PDF receipt header (pdfPhoto, imgSize: JPEG or PNG, fitted in proportion in a framed 28 mm square, initial when there is none, a failed picture is skipped by the PDF layer); tech theme is the default (S.set.theme 'classic' turns it off), body font kept normal with monospace for tag IDs and NFC status, green NFC indicator; roles: reader choice and the Restricted tick box are administrator only, sales staff can link customer tags.
+- Sign-in was already PIN, QR or NFC credential with Administrator and Sales roles; NFC badges added. The helper's endpoints already need the key.
+
 ## Version 1.5.0: batch product selection (2026-11-26)
-- DJ asked for batch selection and deletion of products. Stock and forecast already had tick boxes, Select all, Move selected and Delete selected (administrators only, products move to Historic products).
+- The owner asked for batch selection and deletion of products. Stock and forecast already had tick boxes, Select all, Move selected and Delete selected (administrators only, products move to Historic products).
 - Added the same to Historic products: tick boxes on each card, Select all, Restore selected, and Delete selected forever. New purgeProds(ids) asks once, then needs the override code once; it also clears pack links (src) to the removed products. The single Delete forever button uses it too, so it now also asks before the code.
 - Tested in hidden Edge with test products: select, restore, select all, delete forever of 2, pack link cleared.
 - Note: index.html's committed copy has one lone CR, so git treats it as binary (-text). Never run sed -i on it; edit with Python using newline='' or the diff becomes the whole file.
 - Committed and pushed as v1.5.0 on 2026-11-26. Installer: dist\Setup-TouchPOS-1.5.0.cmd.
 
 ## Installers kept per version (2026-11-26)
-- DJ noticed the 1.4.0 build had overwritten the 1.3.0 installer (dist is not in git). Build-Setup.ps1 now names each installer by version.
+- The owner noticed the 1.4.0 build had overwritten the 1.3.0 installer (dist is not in git). Build-Setup.ps1 now names each installer by version.
 - dist\Setup-TouchPOS-1.3.0.cmd rebuilt from the v1.3.0 tag plus the icon; its 12 files match the copy installed in Program Files\Touch POS exactly. Note: git archive gives the libraries Windows line endings (autocrlf), so the library files were taken from src instead.
 - dist\Setup-TouchPOS-1.4.0.cmd: 14 files, all match src.
 
 ## Version 1.4.1: import fixed for real member lists (2026-11-26)
-- DJ reported the import still not reading files. DJ had 1.4.0 installed and its helper running. The file was the club list on the Desktop (salim claude project\data.csv, 375 members, private, never sent anywhere). Its columns are First name, Last name, Nickname, Status, Email, Phone, Mobile, Address, Probationary safety, Shoot unaccompanied, 8-ring group signed off, Signed off by, Left, Hello Club id and Photo URL. The old reader only knew a column called name, so every row was dropped ("No products, customers or sales found"), and Photo URL was not recognised.
+- The owner reported the import still not reading files. The owner had 1.4.0 installed and its helper running. The file was the club's member list (375 members, private, never sent anywhere or kept in this project). Its columns are First name, Last name, Nickname, Status, Email, Phone, Mobile, Address, Probationary safety, Shoot unaccompanied, 8-ring group signed off, Signed off by, Left, Hello Club id and Photo URL. The old reader only knew a column called name, so every row was dropped ("No products, customers or sales found"), and Photo URL was not recognised.
 - New reader (impCustomer and helpers in index.html): column names are normalised (lowercase, non-letters to underscores) and matched against alias lists (IMPA). Name is the name column, or first plus last name. Delimiter is detected (comma, semicolon, tab, pipe). Encoding is detected (UTF-8 with or without BOM, UTF-16, Windows-1252). JSON can be a plain array or wrapped (customers, members, data and others); nested objects are flattened.
 - Mapping for the club file: Hello Club id becomes extId (the app's own POS-xxxxxx id stays, because credential scanning needs that format). Shoot unaccompanied gives certBy and Probationary safety gives certDate, and either one marks the member as cleared. A Status containing "probation" without a sign-off means requires supervision. 8-ring group signed off and Signed off by give ring8Date and ring8By. Dates are read day first and stored as yyyy-mm-dd. Status, Nickname, Mobile and Address are stored as fields and also summarised in notes.
 - Merge now matches by extId, then by email, so re-importing updates members.
 - If no names are found, the error lists the columns it saw.
 - Tested in hidden Edge against a separate test database on port 47699 (TP_PORT, test only): the real file as CSV, as semicolon UTF-16 and as JSON all gave 375 customers, 370 picture addresses, 102 cleared, 30 requiring supervision and 77 with 8 ring. The real Import screen with a 5-member sample saved 5 pictures to the database, and a second import updated 5 with no duplicates.
-- DJ asked to drop the accessibility rules for this project only. They were removed from docs\rebuild-prompt.md.
+- The owner asked to drop the accessibility rules for this project only. They were removed from docs\rebuild-prompt.md.
 - Installer: dist\Setup-TouchPOS-1.4.1.cmd (14 files match src). The 1.3.0 and 1.4.0 installers are kept.
+
+## Version 1.7.0: backups, customer folders, email, holidays, staff tags, audit log (2026-12-03)
+- Built from the friend's fourth draft (nfc_sales_system_upgrade_prompt 4.md). Not committed yet; the owner approves commits.
+- Helper (touchpos-helper.ps1, 1.7.0): audit table with a SHA-256 hash chain; endpoints /backup, /backups, /restore, /custfile, /custfiles, /smtp, /mail, /mailstate, /audit, /auditcheck. Mailer is a C# background thread (System.Net.Mail, STARTTLS only). The SMTP password is DPAPI-encrypted in smtp.json, outside backups. Customer folders are kept in sync at start and on every customer save; duplicates merge. Out-Json/ConvertTo-Plain must be used for replies (JavaScriptSerializer fails on PowerShell-wrapped values).
+- App (index.html, 1.7.0 block before the final render()): audit hooks wrap save() with a before/after diff, sign-in method tracking, explicit override, email and backup events. Automatic backup 8 s after the last change. receiptOut saves receipts to customer folders and emails them. cartPrice holds changed prices; sale items carry orig, ovBy and ovWhy. holidays() computes UK bank holidays. db-store.js has posStore.api (async).
+- Tested in headless Edge against a test helper: audit, picker, staff self-purchase with price change, receipt in folder, holidays 2026 and 2027 and Scotland, tag-authorised override, display, audit chain, unknown tag to staff, automatic backup, closure email form. Not tested: real email sending (needs a mail server), real NFC hardware, real second monitor.
+- Calendar bug from the draft (adding to the first of the month selects all days) could not be reproduced; ask for exact steps.
+
+## Version 1.7.1 (2026-12-03)
+- Finished the parts of the fourth draft that 1.7.0 only partly did: email status and Retry or Resend in receipt history (mailTxt, mailBtn), Send from customer folders, Notify customers from a closed holiday (holModal), Change order amount (ordPrice), holiday review after rule changes (auditDiff wrapper).
+- docs\how-it-works.md explains each part, as the draft asked.
+- Tested in headless Edge. Still open: the calendar first-of-month bug (not reproduced), real email, NFC and second monitor tests.
+- 1.6.0, 1.7.0 and 1.7.1 are not committed yet.

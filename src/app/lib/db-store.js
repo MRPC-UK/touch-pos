@@ -57,6 +57,18 @@
       if (list) { photos = {}; list.forEach(function (c) { if (c && c.id) photos[c.id] = c.photo || ''; }); }
     },
     clear: function () { call('POST', '/clear', ''); photos = {}; },
+    nfcUrl: function (since, reader) { return BASE + '/nfc?since=' + since + '&r=' + encodeURIComponent(reader || '') + '&k=' + encodeURIComponent(key); },
+    openDisplay: function (m) { try { return call('GET', '/display' + (m ? '?x=' + m.left + '&y=' + m.top + '&w=' + m.width + '&h=' + m.height : '')).status === 200; } catch (e) { return false; } },
+    api: function (method, path, body) {
+      return new Promise(function (res, rej) {
+        var x = new XMLHttpRequest();
+        x.open(method, BASE + path + (path.indexOf('?') < 0 ? '?' : '&') + 'k=' + encodeURIComponent(key), true);
+        if (body != null) x.setRequestHeader('Content-Type', 'text/plain;charset=UTF-8');
+        x.onload = function () { if (x.status !== 200) { rej(new Error(x.responseText || ('Error ' + x.status))); return; } var v = x.responseText; try { v = JSON.parse(v); } catch (e) { } res(v); };
+        x.onerror = function () { rej(new Error('The Touch POS helper is not running.')); };
+        x.send(body == null ? null : body);
+      });
+    },
     pictureUrl: function (u) { return BASE + '/fetch?url=' + encodeURIComponent(u) + '&k=' + encodeURIComponent(key); },
     status: function () { try { return JSON.parse(call('GET', '/status').responseText); } catch (e) { return null; } }
   };
