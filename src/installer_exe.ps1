@@ -2,7 +2,7 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.IO.Compression
 $self = $env:TPSELF
-$ver = '1.7.1'
+$ver = '2.0.0'
 $pf = $env:ProgramW6432
 if (-not $pf) { $pf = $env:ProgramFiles }
 $dir = Join-Path $pf 'Touch POS'

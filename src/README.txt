@@ -1,10 +1,10 @@
-TOUCH POS FOR WINDOWS  (version 1.7.1)
+TOUCH POS FOR WINDOWS  (version 2.0.0)
 ======================================
 Needs nothing except Windows 10 or 11 (32-bit or 64-bit). Opens in its own window using the
 Microsoft Edge engine that is part of Windows. Works without internet (except downloading
 customer pictures from web addresses).
 
-INSTALL / UPDATE: run Setup-TouchPOS-1.7.1.cmd. Running Setup again offers update or uninstall.
+INSTALL / UPDATE: run Setup-TouchPOS-2.0.0.cmd. Running Setup again offers update or uninstall.
 Updating keeps all your data.
 
 SELLING PAGE
@@ -21,7 +21,7 @@ SCREEN
   A- / A+ buttons, Ctrl + mouse wheel, or pinch to zoom. The keyboard button shows an on-screen
   keyboard. Scroll bars are hidden; lists scroll, toolbars stay put. Esc closes a box, Enter does
   the main action. The till locks after the idle time set in Settings: unlock with your PIN
-  (no OK needed) or your QR / NFC credential. Forgot PIN emails an administrator, who can issue a
+  (no OK needed) or your NFC tag. Forgot PIN emails an administrator, who can issue a
   temporary PIN (Staff and credentials > Temp PIN).
 
 NFC READERS AND TAGS
@@ -112,6 +112,19 @@ NEW IN 1.7.0
   tap a picture for the full profile.
   Audit log (Admin > Audit log): who did what and when, who authorised it, before and after.
   Search, filter, export to CSV, and check the log has not been altered.
+
+NEW IN 2.0.0
+- Payments are electronic only: card (linked or another terminal) and bank transfer. Cash is gone.
+- QR codes, wallet passes and NFC tag writing are gone. NFC tags are still read and linked to customers and staff.
+- Customer pictures no longer show on the selling page. They show on the customer display only.
+- The customer display is one window on the chosen monitor. Opening it again moves the same window, never a new one.
+- Backups are saved as JSON, CSV tables and a database copy, with pictures. Import a backup folder from Admin, Import and export.
+- Data password: protects customer folders and backups, with optional encryption (AES-256, PBKDF2 key).
+- Email through Resend or your own SMTP server. Each email status shows which one sent it.
+- Closure emails can be sent now or scheduled. Admin, Settings, Scheduled emails lists them to preview, move, send early or cancel.
+- Opening calendar rules are exact: 1st, 2nd, 3rd, 4th or last weekday of the month, or a date. A single-date rule always wins. The dialog lists the dates a rule applies to before you save.
+- Charts tab for all staff: revenue, transactions or check-ins, by day, week, months or your own dates; one day by hour, 30 or 15 minutes; zoom and drag; busiest day and time, quietest time, and a weekday by hour grid.
+- Optional Xero link: sends each sale as an invoice, with payment, to the organisation you choose.
 
 NEW IN 1.7.1
   Receipt history shows whether each receipt was emailed, with Retry or Resend.

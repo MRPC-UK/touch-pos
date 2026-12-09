@@ -103,4 +103,12 @@ The owner pasted a feature list (it was cut off partway through item 6, sign-in;
 - Finished the parts of the fourth draft that 1.7.0 only partly did: email status and Retry or Resend in receipt history (mailTxt, mailBtn), Send from customer folders, Notify customers from a closed holiday (holModal), Change order amount (ordPrice), holiday review after rule changes (auditDiff wrapper).
 - docs\how-it-works.md explains each part, as the draft asked.
 - Tested in headless Edge. Still open: the calendar first-of-month bug (not reproduced), real email, NFC and second monitor tests.
-- 1.6.0, 1.7.0 and 1.7.1 are not committed yet.
+- 1.6.0, 1.7.0 and 1.7.1 were committed together and pushed as v1.7.1.
+
+## Version 2.0.0 (2026-12-09)
+- Built from the owner's upgrade brief "nfc_sales_system_upgrade_prompt 2.0.md" (kept in DJ's Downloads, not in the project).
+- Helper 2.0.0 (src\touchpos-helper.ps1): Mailer with Resend or SMTP; WinWin.Place keeps a single display window on the chosen monitor; Vault encryption (PBKDF2-SHA256 210,000 rounds, AES-256-CBC with HMAC-SHA256, file header TPENC1); tables mail_jobs and visits; backup endpoints (/bkstart, /bkput, /bkimg, /bkpool, /bkend, /backups, /bkfile, /restoredb, /restorerows, /restorefolders, /bkimport, /bkdecrypt, /bkexport, /safety); /security; /jobs with a 20-second sender; /visit and /visits; /xero, /xero/connect, /xero/callback, /xero/sync; /audit?limit=0&full=1 for complete audit export.
+- App (src\app\index.html): a 2.0 block before the final render() overrides the older functions. Cash, QR codes, wallet passes, tag writing and the camera scan button are gone (old QR functions are shadowed, still in the file; qrcode.min.js removed). NOPIC() hides pictures on the selling page. Charts tab open to sales staff. Group subtotal now uses lprice.
+- Tests: scratchpad mk_t20.py pattern (hidden Edge, file URL with ?k=<helper key>, test helper on port 47698, window.open stubbed). All 13 checks pass. See how-it-works, Testing done.
+- Not tested: Resend, a real SMTP server, a real Xero organisation, real NFC reader and second monitor, encrypted backup import on another computer.
+- Next: the owner's test run.

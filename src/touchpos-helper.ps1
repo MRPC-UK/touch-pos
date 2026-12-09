@@ -5,7 +5,7 @@
 $ErrorActionPreference = 'Stop'
 $port = 47615
 if ($env:TP_PORT) { $port = [int]$env:TP_PORT }  # only for testing; the app always uses 47615
-$helperVersion = '1.7.0'
+$helperVersion = '2.0.0'
 
 $dataDir = $env:TP_DATA
 if (-not $dataDir) { $dataDir = Join-Path $env:ProgramData 'TouchPOS' }
@@ -155,7 +155,8 @@ public static class NfcWatch {
   }
 }
 '@
-  # 1.7.0: email sending on its own thread, so a slow mail server never holds up the till.
+  # Email sending on its own thread, so a slow mail service never holds up the till.
+  # 2.0.0: sends through Resend (HTTPS API) or the shop's own SMTP server.
   Add-Type -AssemblyName System.Security
   Add-Type -TypeDefinition @'
 using System;
@@ -163,9 +164,10 @@ using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Mail;
+using System.Text;
 using System.Threading;
 public static class Mailer {
-  public class Job { public long Id; public string Host = ""; public int Port = 587; public bool Ssl = true; public string User = ""; public string Pass = ""; public string From = ""; public string FromName = ""; public string To = ""; public string Subject = ""; public string Text = ""; public string Html = ""; public string Batch = ""; public List<string> AttNames = new List<string>(); public List<byte[]> AttData = new List<byte[]>(); public string State = "queued"; public string Error = ""; public long Done; }
+  public class Job { public long Id; public string Provider = "smtp"; public string ApiKey = ""; public string ReplyTo = ""; public string Host = ""; public int Port = 587; public bool Ssl = true; public string User = ""; public string Pass = ""; public string From = ""; public string FromName = ""; public string To = ""; public string Subject = ""; public string Text = ""; public string Html = ""; public string Batch = ""; public List<string> AttNames = new List<string>(); public List<byte[]> AttData = new List<byte[]>(); public string State = "queued"; public string Error = ""; public long Done; }
   static readonly object L = new object();
   static readonly Queue<Job> q = new Queue<Job>();
   static readonly Dictionary<long, Job> all = new Dictionary<long, Job>();
@@ -180,34 +182,151 @@ public static class Mailer {
     return j.Id;
   }
   public static Job Get(long id) { lock (L) { Job j; return all.TryGetValue(id, out j) ? j : null; } }
+  static string Js(string s) {
+    if (s == null) return "\"\"";
+    StringBuilder b = new StringBuilder("\"");
+    foreach (char c in s) {
+      switch (c) { case '"': b.Append("\\\""); break; case '\\': b.Append("\\\\"); break; case '\n': b.Append("\\n"); break; case '\r': b.Append("\\r"); break; case '\t': b.Append("\\t"); break;
+        default: if (c < 32 || c == '<' || c == '>' || c == '&' || c > 126) b.Append("\\u" + ((int)c).ToString("x4")); else b.Append(c); break; }
+    }
+    return b.Append('"').ToString();
+  }
+  static void SendResend(Job j) {
+    StringBuilder b = new StringBuilder("{");
+    b.Append("\"from\":" + Js(j.FromName.Length > 0 ? j.FromName.Replace("\"", "") + " <" + j.From + ">" : j.From));
+    b.Append(",\"to\":[" + Js(j.To) + "],\"subject\":" + Js(j.Subject) + ",\"text\":" + Js(j.Text));
+    if (j.Html.Length > 0) b.Append(",\"html\":" + Js(j.Html));
+    if (j.ReplyTo.Length > 0) b.Append(",\"reply_to\":" + Js(j.ReplyTo));
+    if (j.AttNames.Count > 0) {
+      b.Append(",\"attachments\":[");
+      for (int i = 0; i < j.AttNames.Count; i++) { if (i > 0) b.Append(','); b.Append("{\"filename\":" + Js(j.AttNames[i]) + ",\"content\":\"" + Convert.ToBase64String(j.AttData[i]) + "\"}"); }
+      b.Append(']');
+    }
+    b.Append('}');
+    byte[] body = Encoding.UTF8.GetBytes(b.ToString());
+    for (int attempt = 1; ; attempt++) {
+      HttpWebRequest r = (HttpWebRequest)WebRequest.Create("https://api.resend.com/emails");
+      r.Method = "POST"; r.ContentType = "application/json"; r.Timeout = 30000; r.UserAgent = "TouchPOS";
+      r.Headers["Authorization"] = "Bearer " + j.ApiKey;
+      using (Stream s = r.GetRequestStream()) s.Write(body, 0, body.Length);
+      try { using (HttpWebResponse x = (HttpWebResponse)r.GetResponse()) { } return; }
+      catch (WebException e) {
+        HttpWebResponse x = e.Response as HttpWebResponse;
+        if (x == null) throw;
+        string msg; using (StreamReader rd = new StreamReader(x.GetResponseStream())) msg = rd.ReadToEnd();
+        int code = (int)x.StatusCode;
+        if (code == 429 && attempt < 4) { Thread.Sleep(1500 * attempt); continue; }
+        int i = msg.IndexOf("\"message\":\"");
+        if (i >= 0) { int k = msg.IndexOf('"', i + 11); if (k > i) msg = msg.Substring(i + 11, k - i - 11); }
+        throw new Exception("Resend " + code + ": " + msg);
+      }
+    }
+  }
+  static void SendSmtp(Job j) {
+    using (MailMessage m = new MailMessage()) {
+      m.From = new MailAddress(j.From, j.FromName);
+      m.To.Add(j.To);
+      if (j.ReplyTo.Length > 0) m.ReplyToList.Add(j.ReplyTo);
+      m.Subject = j.Subject;
+      m.Body = j.Text;
+      if (j.Html.Length > 0) m.AlternateViews.Add(AlternateView.CreateAlternateViewFromString(j.Html, null, "text/html"));
+      for (int i = 0; i < j.AttNames.Count; i++) m.Attachments.Add(new Attachment(new MemoryStream(j.AttData[i]), j.AttNames[i], "application/pdf"));
+      using (SmtpClient c = new SmtpClient(j.Host, j.Port)) {
+        c.EnableSsl = j.Ssl; c.Timeout = 30000;
+        if (j.User.Length > 0) c.Credentials = new NetworkCredential(j.User, j.Pass);
+        c.Send(m);
+      }
+    }
+  }
   static void Run() {
     try { ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072; } catch { }
     while (true) {
       Job j;
       lock (L) { while (q.Count == 0) Monitor.Wait(L); j = q.Dequeue(); j.State = "sending"; }
       try {
-        using (MailMessage m = new MailMessage()) {
-          m.From = new MailAddress(j.From, j.FromName);
-          m.To.Add(j.To);
-          m.Subject = j.Subject;
-          if (j.Html.Length > 0) {
-            m.Body = j.Text;
-            m.AlternateViews.Add(AlternateView.CreateAlternateViewFromString(j.Html, null, "text/html"));
-          } else m.Body = j.Text;
-          for (int i = 0; i < j.AttNames.Count; i++) m.Attachments.Add(new Attachment(new MemoryStream(j.AttData[i]), j.AttNames[i], "application/pdf"));
-          using (SmtpClient c = new SmtpClient(j.Host, j.Port)) {
-            c.EnableSsl = j.Ssl; c.Timeout = 30000;
-            if (j.User.Length > 0) c.Credentials = new NetworkCredential(j.User, j.Pass);
-            c.Send(m);
-          }
-        }
+        if (j.Provider == "resend") SendResend(j); else SendSmtp(j);
         j.State = "sent";
       } catch (Exception e) {
         Exception x = e; while (x.InnerException != null) x = x.InnerException;
         j.State = "failed"; j.Error = e.Message + (x != e ? " (" + x.Message + ")" : "");
       }
-      j.Pass = ""; j.AttData.Clear(); j.Done = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1)).TotalMilliseconds;
-      if (j.Batch.Length > 0) Thread.Sleep(1200);  // bulk mail goes out gently
+      j.Pass = ""; j.ApiKey = ""; j.AttData.Clear(); j.Done = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1)).TotalMilliseconds;
+      if (j.Batch.Length > 0) Thread.Sleep(j.Provider == "resend" ? 600 : 1200);  // bulk mail goes out gently
+    }
+  }
+}
+'@
+  # 2.0.0: one customer display window only. Finds it by its title, puts it on the chosen monitor and closes extras.
+  Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class WinWin {
+  delegate bool EnumProc(IntPtr h, IntPtr l);
+  [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc f, IntPtr l);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int c);
+  [DllImport("user32.dll")] static extern bool MoveWindow(IntPtr h, int x, int y, int w, int hh, bool r);
+  [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr h);
+  [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+  public static List<IntPtr> Find(string prefix) {
+    List<IntPtr> o = new List<IntPtr>();
+    EnumWindows(delegate (IntPtr h, IntPtr l) {
+      if (!IsWindowVisible(h)) return true;
+      StringBuilder s = new StringBuilder(256); GetWindowText(h, s, 256);
+      if (s.ToString().StartsWith(prefix, StringComparison.Ordinal)) o.Add(h);
+      return true;
+    }, IntPtr.Zero);
+    return o;
+  }
+  public static int Place(string prefix, int x, int y, int w, int h) {
+    List<IntPtr> l = Find(prefix);
+    for (int i = 1; i < l.Count; i++) PostMessage(l[i], 0x0010, IntPtr.Zero, IntPtr.Zero);
+    if (l.Count == 0) return 0;
+    ShowWindow(l[0], 9);
+    if (w > 0 && h > 0) MoveWindow(l[0], x, y, w, h, true);
+    BringWindowToTop(l[0]); SetForegroundWindow(l[0]);
+    return l.Count;
+  }
+}
+'@
+  # 2.0.0: file encryption. AES-256 (CBC) with an HMAC-SHA256 seal over the whole file (encrypt-then-MAC),
+  # keys from a password with PBKDF2-SHA256. AES-GCM is not available in Windows PowerShell 5.1 (.NET Framework).
+  Add-Type -TypeDefinition @'
+using System;
+using System.Security.Cryptography;
+using System.Text;
+public static class Vault {
+  static readonly byte[] Magic = Encoding.ASCII.GetBytes("TPENC1");
+  static byte[] Sub(byte[] k, string s) { using (HMACSHA256 h = new HMACSHA256(k)) return h.ComputeHash(Encoding.UTF8.GetBytes(s)); }
+  public static byte[] Derive(string pw, byte[] salt, int iters) { using (Rfc2898DeriveBytes d = new Rfc2898DeriveBytes(pw, salt, iters, HashAlgorithmName.SHA256)) return d.GetBytes(32); }
+  public static byte[] Random(int n) { byte[] b = new byte[n]; using (RandomNumberGenerator r = RandomNumberGenerator.Create()) r.GetBytes(b); return b; }
+  public static bool IsEnc(byte[] b) { if (b == null || b.Length < 6 + 16 + 16 + 32) return false; for (int i = 0; i < 6; i++) if (b[i] != Magic[i]) return false; return true; }
+  public static byte[] Enc(byte[] data, byte[] key) {
+    byte[] ct, iv;
+    using (Aes a = Aes.Create()) {
+      a.KeySize = 256; a.Key = Sub(key, "enc"); a.Mode = CipherMode.CBC; a.Padding = PaddingMode.PKCS7; a.GenerateIV(); iv = a.IV;
+      using (ICryptoTransform t = a.CreateEncryptor()) ct = t.TransformFinalBlock(data, 0, data.Length);
+    }
+    byte[] o = new byte[6 + 16 + ct.Length + 32];
+    Buffer.BlockCopy(Magic, 0, o, 0, 6); Buffer.BlockCopy(iv, 0, o, 6, 16); Buffer.BlockCopy(ct, 0, o, 22, ct.Length);
+    byte[] mac; using (HMACSHA256 h = new HMACSHA256(Sub(key, "mac"))) mac = h.ComputeHash(o, 0, 22 + ct.Length);
+    Buffer.BlockCopy(mac, 0, o, 22 + ct.Length, 32);
+    return o;
+  }
+  public static byte[] Dec(byte[] b, byte[] key) {
+    if (!IsEnc(b)) throw new Exception("Not an encrypted Touch POS file");
+    int n = b.Length - 22 - 32;
+    byte[] mac; using (HMACSHA256 h = new HMACSHA256(Sub(key, "mac"))) mac = h.ComputeHash(b, 0, 22 + n);
+    int diff = 0; for (int i = 0; i < 32; i++) diff |= mac[i] ^ b[22 + n + i];
+    if (diff != 0) throw new Exception("Wrong password, or the file was changed");
+    byte[] iv = new byte[16]; Buffer.BlockCopy(b, 6, iv, 0, 16);
+    using (Aes a = Aes.Create()) {
+      a.KeySize = 256; a.Key = Sub(key, "enc"); a.IV = iv; a.Mode = CipherMode.CBC; a.Padding = PaddingMode.PKCS7;
+      using (ICryptoTransform t = a.CreateDecryptor()) return t.TransformFinalBlock(b, 22, n);
     }
   }
 }
@@ -279,6 +398,11 @@ public static class Mailer {
   # 1.7.0: audit log (add and read only; each entry is chained to the one before by a hash)
   [void](Invoke-Sql 'CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER, user_id TEXT, user_name TEXT, role TEXT, method TEXT, auth_by TEXT, category TEXT, action TEXT, target TEXT, summary TEXT, detail TEXT, prev TEXT, hash TEXT)' @())
   [void](Invoke-Sql 'CREATE INDEX IF NOT EXISTS audit_at ON audit(at)' @())
+  # 2.0.0: scheduled emails and customer visits
+  [void](Invoke-Sql 'CREATE TABLE IF NOT EXISTS mail_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, created INTEGER, created_by TEXT, due INTEGER, status TEXT, subject TEXT, body TEXT, closure_key TEXT, sent INTEGER, failed INTEGER, info TEXT)' @())
+  [void](Invoke-Sql 'UPDATE mail_jobs SET status = ?, info = ? WHERE status = ?' @('interrupted', 'Touch POS closed while this email was sending. Some customers may not have it.', 'sending'))
+  [void](Invoke-Sql 'CREATE TABLE IF NOT EXISTS visits (at INTEGER, cid TEXT, via TEXT)' @())
+  [void](Invoke-Sql 'CREATE INDEX IF NOT EXISTS visits_at ON visits(at)' @())
   $script:ready = $true
   Write-Log ('Helper ' + $helperVersion + ' started, database ' + $dbFile)
 } catch {
@@ -447,7 +571,7 @@ function Save-Profile([string]$id, [string]$name, [byte[]]$blob, [string]$type) 
     $f = Get-CustomerFolder $id $name
     Get-ChildItem -LiteralPath $f -Filter 'profile.*' -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
     $ext = '.jpg'; if ($type -match 'png') { $ext = '.png' } elseif ($type -match 'webp') { $ext = '.webp' } elseif ($type -match 'gif') { $ext = '.gif' }
-    if ($blob -and $blob.Length) { [IO.File]::WriteAllBytes((Join-Path $f ('profile' + $ext)), $blob) }
+    if ($blob -and $blob.Length) { Write-DataFile (Join-Path $f ('profile' + $ext)) $blob }
   } catch { Write-Log ('Profile picture for ' + $id + ' not saved: ' + $_.Exception.Message) }
 }
 function Sync-CustomerFolders {
@@ -487,89 +611,13 @@ function Save-CustomerFile([string]$id, [string]$name, [string]$file, [byte[]]$b
   $leaf = Get-SafeName ([IO.Path]::GetFileNameWithoutExtension($file))
   $ext = [IO.Path]::GetExtension($file); if ($ext -notmatch '^\.[a-zA-Z0-9]{1,5}$') { $ext = '.pdf' }
   $path = Join-Path $f ($leaf + $ext)
-  [IO.File]::WriteAllBytes($path, $bytes)
+  Write-DataFile $path $bytes
   return $path
 }
 
-# Backups. Automatic: a copy of the database (it holds every table, picture and tag) after changes, newest kept.
-# Full: the database, every product and customer picture as files, and all customer folders.
 function Copy-Database([string]$to) {
   [void](Invoke-Sql 'PRAGMA wal_checkpoint(TRUNCATE)' @())
   [IO.File]::Copy($dbFile, $to, $true)
-}
-function New-Backup([string]$kind, [int]$keep) {
-  $stamp = (Get-Date).ToString('yyyy-MM-dd HHmmss')
-  try {
-    if ($kind -eq 'full') {
-      $dir = Join-Path $fullDir $stamp; $i = 2; while (Test-Path -LiteralPath $dir) { $dir = (Join-Path $fullDir $stamp) + ' ' + $i; $i++ }
-      New-Item -ItemType Directory -Force -Path $dir | Out-Null
-      Copy-Database (Join-Path $dir 'touchpos.db')
-      $pm = Join-Path $dir 'Pictures\Products'; $cm = Join-Path $dir 'Pictures\Customers'
-      New-Item -ItemType Directory -Force -Path $pm, $cm | Out-Null
-      $pr = Invoke-Sql 'SELECT v FROM kv WHERE k = ?' @('p')
-      if ($pr.Count) {
-        foreach ($p in @($json.DeserializeObject([string]$pr[0][0]))) {
-          $img = [string]$p['img']
-          if ($img -match '^data:image/(\w+);base64,(.+)$') {
-            $ext = $Matches[1]; if ($ext -eq 'jpeg') { $ext = 'jpg' }
-            try { [IO.File]::WriteAllBytes((Join-Path $pm ((Get-SafeName ([string]$p['name'])) + ' (' + (Get-SafeName ([string]$p['id'])) + ').' + $ext)), [Convert]::FromBase64String($Matches[2])) } catch { }
-          }
-        }
-      }
-      foreach ($r in (Invoke-Sql 'SELECT id, name, photo, photo_type FROM customers WHERE photo IS NOT NULL' @())) {
-        $ext = 'jpg'; if ([string]$r[3] -match 'png') { $ext = 'png' }
-        try { [IO.File]::WriteAllBytes((Join-Path $cm ((Get-SafeName ([string]$r[1])) + ' (' + (Get-SafeName ([string]$r[0])) + ').' + $ext)), $r[2]) } catch { }
-      }
-      Copy-Item -LiteralPath $custDir -Destination (Join-Path $dir 'Customer folders') -Recurse -Force
-      $script:backupState = @{ at = (Get-NowMs); file = $dir; error = '' }
-      Write-Log ('Full backup saved: ' + $dir)
-      return $dir
-    }
-    $f = Join-Path $autoDir ('touchpos ' + $stamp + '.db'); $i = 2
-    while (Test-Path -LiteralPath $f) { $f = Join-Path $autoDir ('touchpos ' + $stamp + ' ' + $i + '.db'); $i++ }
-    Copy-Database $f
-    if ($keep -lt 1) { $keep = 30 }
-    Get-ChildItem -LiteralPath $autoDir -Filter '*.db' -File | Sort-Object LastWriteTime -Descending | Select-Object -Skip $keep | Remove-Item -Force -ErrorAction SilentlyContinue
-    $script:backupState = @{ at = (Get-NowMs); file = $f; error = '' }
-    return $f
-  } catch {
-    $script:backupState = @{ at = (Get-NowMs); file = ''; error = $_.Exception.Message }
-    Write-Log ('Backup failed: ' + $_.Exception.Message)
-    throw
-  }
-}
-function Get-Backups {
-  $o = @()
-  foreach ($f in Get-ChildItem -LiteralPath $autoDir -Filter '*.db' -File -ErrorAction SilentlyContinue) { $o += @{ name = $f.Name; kind = 'auto'; at = [long]($f.LastWriteTimeUtc - [DateTime]'1970-01-01').TotalMilliseconds; size = $f.Length } }
-  foreach ($d in Get-ChildItem -LiteralPath $fullDir -Directory -ErrorAction SilentlyContinue) { if (Test-Path -LiteralPath (Join-Path $d.FullName 'touchpos.db')) { $o += @{ name = $d.Name; kind = 'full'; at = [long]($d.CreationTimeUtc - [DateTime]'1970-01-01').TotalMilliseconds; size = (Get-Item -LiteralPath (Join-Path $d.FullName 'touchpos.db')).Length } } }
-  return @($o | Sort-Object { $_.at } -Descending)
-}
-function Restore-Backup([string]$kind, [string]$name) {
-  if ($name -notmatch '^[\w .()-]+$') { throw 'Unknown backup' }
-  if ($kind -eq 'full') { $src = Join-Path (Join-Path $fullDir $name) 'touchpos.db' } else { $src = Join-Path $autoDir $name }
-  if (-not (Test-Path -LiteralPath $src)) { throw 'That backup no longer exists' }
-  $safety = New-Backup 'auto' 1000
-  [void](Invoke-Sql 'ATTACH DATABASE ? AS b' @($src))
-  try {
-    $mine = @(foreach ($x in (Invoke-Sql 'PRAGMA main.table_info(customers)' @())) { [string]$x[1] })
-    $theirs = @(foreach ($x in (Invoke-Sql 'PRAGMA b.table_info(customers)' @())) { [string]$x[1] })
-    $cols = ($mine | Where-Object { $theirs -contains $_ }) -join ', '
-    [void](Invoke-Sql 'BEGIN' @())
-    try {
-      [void](Invoke-Sql 'DELETE FROM main.kv' @())
-      [void](Invoke-Sql 'INSERT INTO main.kv (k, v) SELECT k, v FROM b.kv' @())
-      [void](Invoke-Sql 'DELETE FROM main.customers' @())
-      [void](Invoke-Sql ('INSERT INTO main.customers (' + $cols + ') SELECT ' + $cols + ' FROM b.customers') @())
-      [void](Invoke-Sql 'COMMIT' @())
-    } catch { try { [void](Invoke-Sql 'ROLLBACK' @()) } catch { }; throw }
-  } finally { [void](Invoke-Sql 'DETACH DATABASE b' @()) }
-  if ($kind -eq 'full') {
-    $cf = Join-Path (Join-Path $fullDir $name) 'Customer folders'
-    if (Test-Path -LiteralPath $cf) { Get-ChildItem -LiteralPath $cf | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $custDir -Recurse -Force } }
-  }
-  Sync-CustomerFolders
-  Write-Log ('Restored ' + $kind + ' backup ' + $name + ' (the data before it was saved as ' + (Split-Path $safety -Leaf) + ')')
-  return (Split-Path $safety -Leaf)
 }
 
 # Email settings live in smtp.json beside the database, outside every backup and export.
@@ -584,13 +632,17 @@ function Get-SmtpPass($s) {
 }
 function Set-Smtp([string]$body) {
   $n = $json.DeserializeObject($body); $o = Get-Smtp
-  foreach ($k in @('host', 'port', 'security', 'user', 'from', 'fromName')) { if ($n.ContainsKey($k)) { $o[$k] = [string]$n[$k] } }
+  foreach ($k in @('provider', 'host', 'port', 'security', 'user', 'from', 'fromName', 'replyTo')) { if ($n.ContainsKey($k)) { $o[$k] = [string]$n[$k] } }
+  if ($n['resendKey']) { $o['resendKey'] = [Convert]::ToBase64String([Security.Cryptography.ProtectedData]::Protect($utf8.GetBytes([string]$n['resendKey']), $null, 'LocalMachine')) }
+  if ($n['clearKey']) { $o['resendKey'] = '' }
   if ($n['pass']) { $o['pass'] = [Convert]::ToBase64String([Security.Cryptography.ProtectedData]::Protect($utf8.GetBytes([string]$n['pass']), $null, 'LocalMachine')) }
   if ($n['clearPass']) { $o['pass'] = '' }
   [IO.File]::WriteAllText($smtpFile, $json.Serialize($o))
 }
 function Add-Mail($m, $s, [string]$pass) {
   $j = New-Object Mailer+Job
+  if (([string]$s['provider']) -eq 'resend') { $j.Provider = 'resend'; try { $j.ApiKey = $utf8.GetString([Security.Cryptography.ProtectedData]::Unprotect([Convert]::FromBase64String([string]$s['resendKey']), $null, 'LocalMachine')) } catch { } }
+  $j.ReplyTo = [string]$s['replyTo']
   $j.Host = [string]$s['host']; $port = 587; [void][int]::TryParse([string]$s['port'], [ref]$port); $j.Port = $port
   $j.Ssl = ([string]$s['security']) -ne 'none'; $j.User = [string]$s['user']; $j.Pass = $pass
   $j.From = [string]$s['from']; $j.FromName = [string]$s['fromName']
@@ -622,6 +674,346 @@ function Test-AuditChain {
     $prev = [string]$r[13]
   }
   return @{ ok = $true; count = $n; bad = 0 }
+}
+
+
+# ---- 2.0.0: data password and encryption ----
+# security.json holds a random data key twice: sealed with the data password (PBKDF2-SHA256) and with Windows DPAPI
+# for this computer, so the helper can save receipts and backups without asking, while people must enter the password
+# to browse, export or decrypt. With encryption on, files in Files\Customers and Files\Backups end in .enc.
+$secFile = Join-Path $dataDir 'security.json'
+$bkRoot = Join-Path $filesDir 'Backups'
+$poolDir = Join-Path $bkRoot 'Images'
+$importDir = Join-Path $bkRoot 'Imported'
+$exportDir = Join-Path $filesDir 'Exports'
+$script:dek = $null; $script:secOn = $false; $script:unlockUntil = 0
+function Get-Sec { if (-not (Test-Path -LiteralPath $secFile)) { return @{} }; try { return $json.DeserializeObject([IO.File]::ReadAllText($secFile)) } catch { return @{} } }
+function Save-Sec($o) { [IO.File]::WriteAllText($secFile, $json.Serialize($o)) }
+function Initialize-Sec {
+  $s = Get-Sec; $script:secOn = [bool]$s['on']; $script:dek = $null
+  if ($s['dekMachine']) { try { $script:dek = [Security.Cryptography.ProtectedData]::Unprotect([Convert]::FromBase64String([string]$s['dekMachine']), $null, 'LocalMachine') } catch { Write-Log 'Data key could not be opened on this computer' } }
+}
+function Test-HasPassword { return [bool]((Get-Sec)['dekPw']) }
+function Get-DekFromPassword([string]$pw, $s) {
+  if (-not $s) { $s = Get-Sec }
+  if (-not $s['dekPw']) { return $null }
+  try { return [Vault]::Dec([Convert]::FromBase64String([string]$s['dekPw']), [Vault]::Derive($pw, [Convert]::FromBase64String([string]$s['salt']), [int]$s['iters'])) } catch { return $null }
+}
+function Test-Unlocked { if (-not (Test-HasPassword)) { return $true }; return ((Get-NowMs) -lt $script:unlockUntil) }
+function Assert-Unlocked { if (-not (Test-Unlocked)) { throw 'Locked. Enter the data password first.' } }
+function Get-KeyInfo { $s = Get-Sec; if (-not $s['dekPw']) { return $null }; return @{ salt = $s['salt']; iters = $s['iters']; dekPw = $s['dekPw']; note = 'Touch POS backup key. The data password opens it.' } }
+function Set-DataPassword([string]$old, [string]$new) {
+  if ($new.Length -lt 8) { throw 'The password must be at least 8 characters.' }
+  $s = Get-Sec
+  if ($s['dekPw']) { $dek = Get-DekFromPassword $old $s; if (-not $dek) { throw 'The current password is wrong.' } }
+  else { $dek = [Vault]::Random(32) }
+  $salt = [Vault]::Random(16); $iters = 210000
+  $s['salt'] = [Convert]::ToBase64String($salt); $s['iters'] = $iters
+  $s['dekPw'] = [Convert]::ToBase64String([Vault]::Enc($dek, [Vault]::Derive($new, $salt, $iters)))
+  $s['dekMachine'] = [Convert]::ToBase64String([Security.Cryptography.ProtectedData]::Protect($dek, $null, 'LocalMachine'))
+  if (-not $s.ContainsKey('on')) { $s['on'] = $false }
+  Save-Sec $s; Initialize-Sec
+}
+function Get-SecuredFiles { foreach ($d in @($custDir, $bkRoot)) { if (Test-Path -LiteralPath $d) { Get-ChildItem -LiteralPath $d -Recurse -File | Where-Object { $_.Name -ne 'keyinfo.json' } } } }
+function Set-Encryption([bool]$on, [string]$pw) {
+  $s = Get-Sec; $dek = Get-DekFromPassword $pw $s
+  if (-not $dek) { throw 'The password is wrong.' }
+  $n = 0
+  foreach ($f in @(Get-SecuredFiles)) {
+    try {
+      if ($on -and $f.Extension -ne '.enc') { [IO.File]::WriteAllBytes($f.FullName + '.enc', [Vault]::Enc([IO.File]::ReadAllBytes($f.FullName), $dek)); Remove-Item -LiteralPath $f.FullName -Force; $n++ }
+      elseif (-not $on -and $f.Extension -eq '.enc') { $to = $f.FullName.Substring(0, $f.FullName.Length - 4); [IO.File]::WriteAllBytes($to, [Vault]::Dec([IO.File]::ReadAllBytes($f.FullName), $dek)); Remove-Item -LiteralPath $f.FullName -Force; $n++ }
+    } catch { Write-Log ('Encryption change skipped ' + $f.FullName + ': ' + $_.Exception.Message) }
+  }
+  $s['on'] = $on; Save-Sec $s; Initialize-Sec
+  return $n
+}
+function Remove-DataPassword([string]$pw) {
+  if (-not (Get-DekFromPassword $pw)) { throw 'The password is wrong.' }
+  if ($script:secOn) { [void](Set-Encryption $false $pw) }
+  Remove-Item -LiteralPath $secFile -Force; Initialize-Sec; $script:unlockUntil = 0
+}
+# Files under Customers and Backups go through these two, so encryption is applied in one place.
+function Write-DataFile([string]$path, [byte[]]$bytes) {
+  $dir = Split-Path $path; if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+  if ($script:secOn -and $script:dek) {
+    [IO.File]::WriteAllBytes($path + '.enc', [Vault]::Enc($bytes, $script:dek))
+    if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
+  } else {
+    [IO.File]::WriteAllBytes($path, $bytes)
+    if (Test-Path -LiteralPath ($path + '.enc')) { Remove-Item -LiteralPath ($path + '.enc') -Force }
+  }
+}
+function Read-DataFile([string]$path) {
+  if (Test-Path -LiteralPath ($path + '.enc')) {
+    if (-not $script:dek) { throw 'This file is encrypted and the data key is not available on this computer.' }
+    return [Vault]::Dec([IO.File]::ReadAllBytes($path + '.enc'), $script:dek)
+  }
+  if (Test-Path -LiteralPath $path) { return [IO.File]::ReadAllBytes($path) }
+  throw ('Missing file: ' + (Split-Path $path -Leaf))
+}
+function Test-DataFile([string]$path) { return ((Test-Path -LiteralPath $path) -or (Test-Path -LiteralPath ($path + '.enc'))) }
+function Get-PlainName([string]$n) { if ($n.EndsWith('.enc')) { return $n.Substring(0, $n.Length - 4) }; return $n }
+
+# ---- 2.0.0: backups as JSON and CSV ----
+# The page builds backup.json and the CSV tables; the helper writes them (encrypted when that is on), keeps a copy of
+# the database, and stores pictures by content in Backups\Images so automatic backups only add pictures that changed.
+# A full backup also copies its pictures and every customer folder inside itself, so it can be moved elsewhere.
+function Test-BackupName([string]$n) { if ($n -notmatch '^[\w .()-]+$') { throw 'Unknown backup' } }
+function Get-BackupDir([string]$kind, [string]$name) {
+  Test-BackupName $name
+  switch ($kind) { 'full' { return (Join-Path $fullDir $name) } 'auto' { return (Join-Path $autoDir $name) } 'import' { return (Join-Path $importDir $name) } }
+  throw 'Unknown backup kind'
+}
+function Start-Backup([string]$kind) {
+  $stamp = (Get-Date).ToString('yyyy-MM-dd HHmmss')
+  $base = $autoDir; if ($kind -eq 'full') { $base = $fullDir }
+  $dir = Join-Path $base $stamp; $i = 2; while (Test-Path -LiteralPath $dir) { $dir = (Join-Path $base $stamp) + ' ' + $i; $i++ }
+  New-Item -ItemType Directory -Force -Path $dir | Out-Null
+  $tmp = Join-Path $dataDir ('backup-' + [guid]::NewGuid().ToString('N') + '.db')
+  try { Copy-Database $tmp; Write-DataFile (Join-Path $dir 'touchpos.db') ([IO.File]::ReadAllBytes($tmp)) } finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+  $ki = Get-KeyInfo; if ($ki) { [IO.File]::WriteAllText((Join-Path $dir 'keyinfo.json'), $json.Serialize($ki)) }
+  if ($kind -eq 'full') { Copy-Item -LiteralPath $custDir -Destination (Join-Path $dir 'Customer folders') -Recurse -Force }
+  return (Split-Path $dir -Leaf)
+}
+function Complete-Backup([string]$kind, [string]$name, [int]$keep) {
+  $dir = Get-BackupDir $kind $name
+  [IO.File]::WriteAllText((Join-Path $dir 'complete.txt'), (Get-Date).ToString('o'))
+  if ($kind -eq 'auto') {
+    if ($keep -lt 1) { $keep = 30 }
+    Get-ChildItem -LiteralPath $autoDir -Directory | Sort-Object Name -Descending | Select-Object -Skip $keep | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    Get-ChildItem -LiteralPath $autoDir -Filter '*.db' -File | Sort-Object LastWriteTime -Descending | Select-Object -Skip $keep | Remove-Item -Force -ErrorAction SilentlyContinue
+  }
+  $script:backupState = @{ at = (Get-NowMs); file = $name; error = '' }
+}
+function Get-Backups {
+  $o = @()
+  foreach ($pair in @(@('auto', $autoDir), @('full', $fullDir), @('import', $importDir))) {
+    foreach ($d in Get-ChildItem -LiteralPath $pair[1] -Directory -ErrorAction SilentlyContinue) {
+      $fmt = @(); if (Test-DataFile (Join-Path $d.FullName 'backup.json')) { $fmt += 'json' }; if (Test-DataFile (Join-Path $d.FullName 'csv\customers.csv')) { $fmt += 'csv' }; if (Test-DataFile (Join-Path $d.FullName 'touchpos.db')) { $fmt += 'db' }
+      if (-not $fmt.Count) { continue }
+      $done = (Test-Path -LiteralPath (Join-Path $d.FullName 'complete.txt')) -or $pair[0] -eq 'import'
+      $sz = 0L; foreach ($f in Get-ChildItem -LiteralPath $d.FullName -Recurse -File -ErrorAction SilentlyContinue) { $sz += $f.Length }
+      $o += @{ name = $d.Name; kind = $pair[0]; formats = $fmt; complete = $done; enc = [bool](Get-ChildItem -LiteralPath $d.FullName -Filter '*.enc' -File -ErrorAction SilentlyContinue); at = [long]($d.CreationTimeUtc - [DateTime]'1970-01-01').TotalMilliseconds; size = $sz }
+    }
+  }
+  foreach ($f in Get-ChildItem -LiteralPath $autoDir -Filter '*.db' -File -ErrorAction SilentlyContinue) { $o += @{ name = $f.Name; kind = 'auto'; formats = @('db'); complete = $true; enc = $false; at = [long]($f.LastWriteTimeUtc - [DateTime]'1970-01-01').TotalMilliseconds; size = $f.Length } }
+  return @($o | Sort-Object { $_.at } -Descending)
+}
+function Get-BackupFile([string]$kind, [string]$name, [string]$f) {
+  if ($f -notmatch '^[\w .()/-]+$' -or $f -match '\.\.') { throw 'Unknown file' }
+  $f = $f -replace '/', '\'
+  if ($kind -eq 'pool') { return Read-DataFile (Join-Path $poolDir (Split-Path $f -Leaf)) }
+  $dir = Get-BackupDir $kind $name
+  $p = Join-Path $dir $f
+  if ($f -like 'images\*' -and -not (Test-DataFile $p)) { $p = Join-Path $poolDir (Split-Path $f -Leaf) }
+  return Read-DataFile $p
+}
+# Database-copy restore (also used for old 1.7 backups): replaces every table from the copy.
+function Restore-Database([string]$kind, [string]$name) {
+  if ($name.EndsWith('.db')) { Test-BackupName $name; $bytes = [IO.File]::ReadAllBytes((Join-Path $autoDir $name)) }
+  else { $bytes = Read-DataFile (Join-Path (Get-BackupDir $kind $name) 'touchpos.db') }
+  $safety = Start-Backup 'auto'; Complete-Backup 'auto' $safety 1000
+  $src = Join-Path $dataDir ('restore-' + [guid]::NewGuid().ToString('N') + '.db'); [IO.File]::WriteAllBytes($src, $bytes)
+  [void](Invoke-Sql 'ATTACH DATABASE ? AS b' @($src))
+  try {
+    $mine = @(foreach ($x in (Invoke-Sql 'PRAGMA main.table_info(customers)' @())) { [string]$x[1] })
+    $theirs = @(foreach ($x in (Invoke-Sql 'PRAGMA b.table_info(customers)' @())) { [string]$x[1] })
+    $cols = ($mine | Where-Object { $theirs -contains $_ }) -join ', '
+    $hasJobs = [bool](Invoke-Sql "SELECT 1 FROM b.sqlite_master WHERE name = 'mail_jobs'" @()).Count
+    [void](Invoke-Sql 'BEGIN' @())
+    try {
+      [void](Invoke-Sql 'DELETE FROM main.kv' @())
+      [void](Invoke-Sql 'INSERT INTO main.kv (k, v) SELECT k, v FROM b.kv' @())
+      [void](Invoke-Sql 'DELETE FROM main.customers' @())
+      [void](Invoke-Sql ('INSERT INTO main.customers (' + $cols + ') SELECT ' + $cols + ' FROM b.customers') @())
+      if ($hasJobs) { [void](Invoke-Sql 'DELETE FROM main.mail_jobs' @()); [void](Invoke-Sql 'INSERT INTO main.mail_jobs SELECT * FROM b.mail_jobs' @()) }
+      [void](Invoke-Sql 'COMMIT' @())
+    } catch { try { [void](Invoke-Sql 'ROLLBACK' @()) } catch { }; throw }
+  } finally { [void](Invoke-Sql 'DETACH DATABASE b' @()); Remove-Item -LiteralPath $src -Force -ErrorAction SilentlyContinue }
+  Restore-CustomerFolders $kind $name
+  return $safety
+}
+function Restore-CustomerFolders([string]$kind, [string]$name) {
+  if ($name.EndsWith('.db')) { Sync-CustomerFolders; return }
+  $cf = Join-Path (Get-BackupDir $kind $name) 'Customer folders'
+  if (Test-Path -LiteralPath $cf) { Get-ChildItem -LiteralPath $cf | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $custDir -Recurse -Force } }
+  Sync-CustomerFolders
+}
+# Audit and scheduled email rows from a JSON or CSV backup. The audit rows keep their original hashes,
+# so the chain check still works after a restore; the restore itself is then logged on top.
+function Restore-Rows([string]$body) {
+  $d = $json.DeserializeObject($body)
+  [void](Invoke-Sql 'BEGIN' @())
+  try {
+    if ($null -ne $d['audit']) {
+      [void](Invoke-Sql 'DELETE FROM audit' @())
+      foreach ($e in @($d['audit'])) { [void](Invoke-Sql ('INSERT INTO audit (id, at, ' + ($auditCols -join ', ') + ', prev, hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)') (@([long]$e['id'], [long]$e['at']) + @($auditCols | ForEach-Object { [string]$e[$_] }) + @([string]$e['prev'], [string]$e['hash']))) }
+    }
+    if ($null -ne $d['jobs']) {
+      [void](Invoke-Sql 'DELETE FROM mail_jobs' @())
+      foreach ($j in @($d['jobs'])) { [void](Invoke-Sql ('INSERT INTO mail_jobs (' + ($jobCols -join ', ') + ') VALUES (' + (($jobCols | ForEach-Object { '?' }) -join ', ') + ')') @($jobCols | ForEach-Object { $v = $j[$_]; if ($null -eq $v) { '' } elseif ($_ -in @('id', 'created', 'due', 'sent', 'failed')) { [long]$v } else { [string]$v } })) }
+    }
+    [void](Invoke-Sql 'COMMIT' @())
+  } catch { try { [void](Invoke-Sql 'ROLLBACK' @()) } catch { }; throw }
+}
+
+# ---- 2.0.0: scheduled emails (closure notices) ----
+# Jobs live in the database, so they are in every backup and still go out after the app restarts.
+$jobCols = @('id', 'created', 'created_by', 'due', 'status', 'subject', 'body', 'closure_key', 'sent', 'failed', 'info')
+$script:jobTrack = @{}; $script:nextTick = 0
+function Get-Jobs { return @(foreach ($r in (Invoke-Sql ('SELECT ' + ($jobCols -join ', ') + ' FROM mail_jobs ORDER BY due DESC, id DESC') @())) { $o = @{}; for ($i = 0; $i -lt $jobCols.Count; $i++) { $o[$jobCols[$i]] = $r[$i] }; $o }) }
+function Set-Job([string]$body) {
+  $d = $json.DeserializeObject($body); $id = 0L; [void][long]::TryParse([string]$d['id'], [ref]$id)
+  if ($id -eq 0) {
+    [void](Invoke-Sql 'INSERT INTO mail_jobs (created, created_by, due, status, subject, body, closure_key, sent, failed, info) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?)' @((Get-NowMs), [string]$d['created_by'], [long]$d['due'], 'scheduled', [string]$d['subject'], [string]$d['body'], [string]$d['closure_key'], ''))
+    $id = (Invoke-Sql 'SELECT last_insert_rowid()' @())[0][0]
+  } else {
+    $cur = Invoke-Sql 'SELECT status FROM mail_jobs WHERE id = ?' @($id); if (-not $cur.Count) { throw 'That scheduled email no longer exists.' }
+    if ([string]$cur[0][0] -ne 'scheduled') { throw 'That email has already been sent or cancelled.' }
+    if ($d['status'] -eq 'cancelled') { [void](Invoke-Sql 'UPDATE mail_jobs SET status = ? WHERE id = ?' @('cancelled', $id)) }
+    else {
+      foreach ($k in @('subject', 'body')) { if ($d.ContainsKey($k)) { [void](Invoke-Sql ('UPDATE mail_jobs SET ' + $k + ' = ? WHERE id = ?') @([string]$d[$k], $id)) } }
+      if ($d.ContainsKey('due')) { [void](Invoke-Sql 'UPDATE mail_jobs SET due = ? WHERE id = ?' @([long]$d['due'], $id)) }
+      if ($d['now']) { [void](Invoke-Sql 'UPDATE mail_jobs SET due = ? WHERE id = ?' @((Get-NowMs), $id)); $script:nextTick = 0 }
+    }
+  }
+  return $id
+}
+function Get-MailConfig {
+  $s = Get-Smtp
+  if (([string]$s['provider']) -eq 'resend') { if (-not $s['resendKey'] -or -not $s['from']) { return $null } }
+  elseif (-not $s['host'] -or -not $s['from']) { return $null }
+  return $s
+}
+function Invoke-JobTick {
+  if ((Get-NowMs) -lt $script:nextTick) { return }
+  $script:nextTick = (Get-NowMs) + 20000
+  try {
+    foreach ($r in (Invoke-Sql 'SELECT id, subject, body, created_by FROM mail_jobs WHERE status = ? AND due <= ?' @('scheduled', (Get-NowMs)))) {
+      $id = [long]$r[0]; $s = Get-MailConfig
+      if (-not $s) { [void](Invoke-Sql 'UPDATE mail_jobs SET status = ?, info = ? WHERE id = ?' @('failed', 'Email is not set up.', $id)); Add-Audit @{ user_name = 'Scheduled email'; category = 'Email'; action = 'Scheduled email failed'; target = [string]$r[1]; summary = 'Email is not set up.' }; continue }
+      $pass = Get-SmtpPass $s; $seen = @{}; $ids = @()
+      foreach ($c in (Invoke-Sql "SELECT name, email FROM customers WHERE email LIKE '%_@_%._%'" @())) {
+        $e = ([string]$c[1]).Trim(); if ($seen[$e.ToLower()]) { continue }; $seen[$e.ToLower()] = 1
+        $ids += Add-Mail @{ to = $e; subject = [string]$r[1]; text = ([string]$r[2]).Replace('{name}', [string]$c[0]); batch = 'job-' + $id } $s $pass
+      }
+      $script:jobTrack[[string]$id] = $ids
+      [void](Invoke-Sql 'UPDATE mail_jobs SET status = ?, info = ? WHERE id = ?' @('sending', ([string]$ids.Count + ' recipients'), $id))
+      Add-Audit @{ user_name = 'Scheduled email'; category = 'Email'; action = 'Scheduled email started'; target = [string]$r[1]; summary = ([string]$ids.Count + ' customers. Scheduled by ' + [string]$r[3]) }
+    }
+    foreach ($k in @($script:jobTrack.Keys)) {
+      $sent = 0; $fail = 0; $open = 0; $errs = @()
+      foreach ($m in $script:jobTrack[$k]) { $j = [Mailer]::Get($m); if (-not $j) { continue }; if ($j.State -eq 'sent') { $sent++ } elseif ($j.State -eq 'failed') { $fail++; if ($errs.Count -lt 3) { $errs += ($j.To + ': ' + $j.Error) } } else { $open++ } }
+      [void](Invoke-Sql 'UPDATE mail_jobs SET sent = ?, failed = ? WHERE id = ?' @($sent, $fail, [long]$k))
+      if ($open -eq 0) {
+        $script:jobTrack.Remove($k)
+        [void](Invoke-Sql 'UPDATE mail_jobs SET status = ?, info = ? WHERE id = ?' @('sent', ($errs -join '; '), [long]$k))
+        Add-Audit @{ user_name = 'Scheduled email'; category = 'Email'; action = 'Scheduled email finished'; target = ('Job ' + $k); summary = ([string]$sent + ' sent, ' + [string]$fail + ' failed'); detail = ($errs -join "`n") }
+      }
+    }
+  } catch { Write-Log ('Scheduled email check failed: ' + $_.Exception.Message) }
+}
+
+# ---- 2.0.0: customer visits (taps and customer choices), for the traffic charts ----
+function Add-Visit([string]$body) { $d = $json.DeserializeObject($body); [void](Invoke-Sql 'INSERT INTO visits (at, cid, via) VALUES (?, ?, ?)' @((Get-NowMs), [string]$d['cid'], [string]$d['via'])) }
+
+# ---- 2.0.0: Xero (optional) ----
+# OAuth 2.0 with PKCE. Tokens are encrypted for this computer (DPAPI) in xero.json, outside every backup.
+$xeroFile = Join-Path $dataDir 'xero.json'
+$script:xeroAuth = $null
+function Get-Xero { if (-not (Test-Path -LiteralPath $xeroFile)) { return @{} }; try { return $json.DeserializeObject([IO.File]::ReadAllText($xeroFile)) } catch { return @{} } }
+function Save-Xero($o) { [IO.File]::WriteAllText($xeroFile, $json.Serialize($o)) }
+function Protect-Text([string]$t) { return [Convert]::ToBase64String([Security.Cryptography.ProtectedData]::Protect($utf8.GetBytes($t), $null, 'LocalMachine')) }
+function Unprotect-Text([string]$t) { if (-not $t) { return '' }; try { return $utf8.GetString([Security.Cryptography.ProtectedData]::Unprotect([Convert]::FromBase64String($t), $null, 'LocalMachine')) } catch { return '' } }
+function Get-B64Url([byte[]]$b) { return ([Convert]::ToBase64String($b)).TrimEnd('=').Replace('+', '-').Replace('/', '_') }
+function Get-XeroRedirect { return ('http://localhost:' + $port + '/xero/callback') }
+function Start-XeroConnect {
+  $x = Get-Xero; if (-not $x['clientId']) { throw 'Enter the Xero client ID first.' }
+  $ver = Get-B64Url ([Vault]::Random(32)); $state = Get-B64Url ([Vault]::Random(16))
+  $ch = Get-B64Url ($script:sha.ComputeHash([Text.Encoding]::ASCII.GetBytes($ver)))
+  $script:xeroAuth = @{ ver = $ver; state = $state; at = (Get-NowMs) }
+  $scope = 'openid profile email offline_access accounting.transactions accounting.contacts accounting.settings'
+  return ('https://login.xero.com/identity/connect/authorize?response_type=code&client_id=' + [uri]::EscapeDataString([string]$x['clientId']) + '&redirect_uri=' + [uri]::EscapeDataString((Get-XeroRedirect)) + '&scope=' + [uri]::EscapeDataString($scope) + '&state=' + $state + '&code_challenge=' + $ch + '&code_challenge_method=S256')
+}
+function Invoke-XeroToken([hashtable]$form) {
+  $x = Get-Xero; $form['client_id'] = [string]$x['clientId']
+  $sec = Unprotect-Text ([string]$x['clientSecret']); if ($sec) { $form['client_secret'] = $sec }
+  $t = Invoke-RestMethod -Method Post -Uri 'https://identity.xero.com/connect/token' -Body $form -ContentType 'application/x-www-form-urlencoded' -TimeoutSec 30
+  $x['access'] = Protect-Text ([string]$t.access_token); $x['refresh'] = Protect-Text ([string]$t.refresh_token); $x['expires'] = (Get-NowMs) + ([long]$t.expires_in * 1000)
+  Save-Xero $x
+}
+function Complete-XeroConnect([string]$code, [string]$state) {
+  if (-not $script:xeroAuth -or $state -ne $script:xeroAuth.state -or ((Get-NowMs) - $script:xeroAuth.at) -gt 900000) { throw 'This sign-in link has expired. Start again from Touch POS.' }
+  Invoke-XeroToken @{ grant_type = 'authorization_code'; code = $code; redirect_uri = (Get-XeroRedirect); code_verifier = $script:xeroAuth.ver }
+  $script:xeroAuth = $null
+  $x = Get-Xero; $conns = @(Invoke-RestMethod -Uri 'https://api.xero.com/connections' -Headers @{ Authorization = 'Bearer ' + (Unprotect-Text ([string]$x['access'])) } -TimeoutSec 30)
+  $x['tenants'] = @($conns | ForEach-Object { @{ id = [string]$_.tenantId; name = [string]$_.tenantName; conn = [string]$_.id } })
+  if (-not $x['tenantId'] -and $conns.Count) { $x['tenantId'] = [string]$conns[0].tenantId; $x['tenantName'] = [string]$conns[0].tenantName }
+  $x['error'] = ''; Save-Xero $x
+}
+function Get-XeroHeaders {
+  $x = Get-Xero; if (-not $x['refresh']) { throw 'Xero is not connected.' }
+  if ([long]$x['expires'] -lt ((Get-NowMs) + 60000)) { Invoke-XeroToken @{ grant_type = 'refresh_token'; refresh_token = (Unprotect-Text ([string]$x['refresh'])) }; $x = Get-Xero }
+  if (-not $x['tenantId']) { throw 'Choose a Xero organisation first.' }
+  return @{ Authorization = 'Bearer ' + (Unprotect-Text ([string]$x['access'])); 'xero-tenant-id' = [string]$x['tenantId']; Accept = 'application/json' }
+}
+function Get-XeroError($e) {
+  $m = $e.Exception.Message
+  try { $rd = New-Object IO.StreamReader($e.Exception.Response.GetResponseStream()); $b = $rd.ReadToEnd(); if ($b) { $d = $json.DeserializeObject($b); if ($d['Elements']) { $v = @(); foreach ($el in $d['Elements']) { foreach ($ve in @($el['ValidationErrors'])) { if ($ve) { $v += [string]$ve['Message'] } } }; if ($v.Count) { return ($v -join '; ') } }; if ($d['Message']) { return [string]$d['Message'] }; if ($d['Detail']) { return [string]$d['Detail'] } } } catch { }
+  return $m
+}
+# Sends sales to Xero as invoices (with a payment when the payment method is mapped to a Xero account).
+function Sync-Xero([string]$body) {
+  $x = Get-Xero; $map = $x['map']; if (-not $map) { $map = @{} }
+  $h = Get-XeroHeaders; $out = @()
+  foreach ($s in @($json.DeserializeObject($body))) {
+    $res = @{ id = [string]$s['id']; ok = $false }
+    try {
+      $c = $s['contact']; $contact = @{}
+      if ($c -and $c['xeroId']) { $contact = @{ ContactID = [string]$c['xeroId'] } }
+      elseif ($c -and $c['name']) { $contact = @{ Name = ([string]$c['name'] + ' (' + [string]$c['id'] + ')'); EmailAddress = [string]$c['email'] } }
+      else { $contact = @{ Name = 'Walk-in customer' } }
+      $lines = @(foreach ($i in @($s['items'])) {
+        $d = [string]$i['name']; if ($null -ne $i['orig'] -and [string]$i['orig'] -ne '') { $d = $d + ' (normal price ' + [string]$i['orig'] + ', changed by ' + [string]$i['ovBy'] + $(if ($i['ovWhy']) { ': ' + [string]$i['ovWhy'] } else { '' }) + ')' }
+        $li = @{ Description = $d; Quantity = [double]$i['qty']; UnitAmount = [double]$i['price']; AccountCode = [string]$map['sales'] }
+        if ($map['tax']) { $li['TaxType'] = [string]$map['tax'] }
+        $li
+      })
+      $day = ([DateTimeOffset]::FromUnixTimeMilliseconds([long]$s['ts'])).LocalDateTime.ToString('yyyy-MM-dd')
+      $inv = @{ Type = 'ACCREC'; Contact = $contact; Date = $day; DueDate = $day; LineAmountTypes = 'Inclusive'; Reference = [string]$s['id']; Status = 'AUTHORISED'; LineItems = $lines }
+      $hh = $h.Clone(); $hh['Idempotency-Key'] = 'tp-inv-' + [string]$s['id']
+      $r = Invoke-RestMethod -Method Post -Uri 'https://api.xero.com/api.xro/2.0/Invoices' -Headers $hh -Body ($utf8.GetBytes($json.Serialize(@{ Invoices = @($inv) }))) -ContentType 'application/json; charset=utf-8' -TimeoutSec 60
+      $iv = $r.Invoices[0]; $res.inv = [string]$iv.InvoiceID; $res.number = [string]$iv.InvoiceNumber; $res.contact = [string]$iv.Contact.ContactID
+      $acct = [string]$map['pay'][[string]$s['payId']]; if (-not $acct) { $acct = [string]$map['payDefault'] }
+      if ($acct -and [double]$s['total'] -gt 0) {
+        $hh['Idempotency-Key'] = 'tp-pay-' + [string]$s['id']
+        $p = @{ Invoice = @{ InvoiceID = $res.inv }; Account = @{ Code = $acct }; Date = $day; Amount = [double]$s['total']; Reference = [string]$s['payLabel'] }
+        [void](Invoke-RestMethod -Method Put -Uri 'https://api.xero.com/api.xro/2.0/Payments' -Headers $hh -Body ($utf8.GetBytes($json.Serialize(@{ Payments = @($p) }))) -ContentType 'application/json; charset=utf-8' -TimeoutSec 60)
+        $res.paid = $true
+      }
+      $res.ok = $true
+    } catch { $res.err = Get-XeroError $_ }
+    $out += $res
+  }
+  $x = Get-Xero; $x['last'] = (Get-NowMs); $x['error'] = (@($out | Where-Object { -not $_.ok } | ForEach-Object { $_.err }) | Select-Object -First 1); Save-Xero $x
+  return $out
+}
+function Get-XeroStatus {
+  $x = Get-Xero
+  return @{ clientId = [string]$x['clientId']; hasSecret = [bool]$x['clientSecret']; connected = [bool]$x['refresh']; tenants = @(@($x['tenants']) | Where-Object { $_ }); tenantId = [string]$x['tenantId']; tenantName = [string]$x['tenantName']; map = $x['map']; auto = [bool]$x['auto']; on = [bool]$x['on']; last = [long]$x['last']; error = [string]$x['error']; redirect = (Get-XeroRedirect) }
+}
+function Set-XeroConfig([string]$body) {
+  $d = $json.DeserializeObject($body); $x = Get-Xero
+  foreach ($k in @('clientId', 'map', 'auto', 'on')) { if ($d.ContainsKey($k)) { $x[$k] = $d[$k] } }
+  if ($d['clientSecret']) { $x['clientSecret'] = Protect-Text ([string]$d['clientSecret']) }
+  if ($d['tenantId']) { foreach ($t in @($x['tenants'])) { if ($t -and [string]$t['id'] -eq [string]$d['tenantId']) { $x['tenantId'] = [string]$t['id']; $x['tenantName'] = [string]$t['name'] } } }
+  if ($d['disconnect']) {
+    try { $h = Get-XeroHeaders; foreach ($t in @($x['tenants'])) { if ($t -and $t['conn']) { [void](Invoke-RestMethod -Method Delete -Uri ('https://api.xero.com/connections/' + [string]$t['conn']) -Headers @{ Authorization = $h.Authorization } -TimeoutSec 30) } } } catch { Write-Log ('Xero disconnect: ' + $_.Exception.Message) }
+    $x = Get-Xero
+    foreach ($k in @('access', 'refresh', 'expires', 'tenants', 'tenantId', 'tenantName')) { $x.Remove($k) | Out-Null }
+  }
+  Save-Xero $x
 }
 
 function ConvertTo-Plain($o) {
@@ -682,6 +1074,11 @@ function Read-Request($stream) {
 function Invoke-Request($stream, $r) {
   if ($r.method -eq 'OPTIONS') { Send-Reply $stream 204 'text/plain' $null; return }
   if ($r.path -eq '/ping') { Send-Text $stream 200 ('{"app":"touchpos","version":"' + $helperVersion + '"}') 'application/json'; return }
+  if ($r.path -eq '/xero/callback') {
+    $msg = 'Touch POS is connected to Xero. You can close this page.'
+    try { if ($r.query['error']) { throw ('Xero said: ' + [string]$r.query['error']) }; Complete-XeroConnect ([string]$r.query['code']) ([string]$r.query['state']); Add-Audit @{ user_name = 'Xero'; category = 'Settings'; action = 'Xero connected'; target = [string](Get-Xero)['tenantName'] } } catch { $msg = 'Xero connection failed. ' + $_.Exception.Message }
+    Send-Text $stream 200 ('<!doctype html><meta charset="utf-8"><title>Touch POS</title><p style="font:20px Segoe UI,sans-serif;margin:40px">' + [Net.WebUtility]::HtmlEncode($msg) + '</p>') 'text/html; charset=utf-8'; return
+  }
   if ($r.query['k'] -ne $key) { Send-Text $stream 403 'Wrong key'; return }
   switch ($r.path) {
     '/status' {
@@ -721,34 +1118,122 @@ function Invoke-Request($stream, $r) {
       $o = @{ state = [NfcWatch]::State; reader = [NfcWatch]::Active; readers = @([NfcWatch]::Readers); last = [NfcWatch]::LastSeq; taps = $ev }
       Send-Text $stream 200 ($json.Serialize($o)) 'application/json'
     }
-    '/backup' {
-      $keep = 30; [void][int]::TryParse([string]$r.query['keep'], [ref]$keep)
-      $f = New-Backup ([string]$r.query['kind']) $keep
-      Send-Text $stream 200 (Out-Json (@{ file = (Split-Path $f -Leaf); at = $script:backupState.at })) 'application/json'
+    '/security' {
+      if ($r.method -eq 'POST') {
+        $d = $json.DeserializeObject($r.body); $n = 0
+        switch ([string]$d['action']) {
+          'password' { Set-DataPassword ([string]$d['old']) ([string]$d['new']); $script:unlockUntil = (Get-NowMs) + 900000 }
+          'encrypt' { $n = Set-Encryption ([bool]$d['on']) ([string]$d['pw']) }
+          'remove' { Remove-DataPassword ([string]$d['pw']) }
+          'unlock' { if (-not (Get-DekFromPassword ([string]$d['pw']))) { Send-Text $stream 403 'The password is wrong.'; return }; $script:unlockUntil = (Get-NowMs) + 900000 }
+          'lock' { $script:unlockUntil = 0 }
+          default { throw 'Unknown action' }
+        }
+        Send-Text $stream 200 (Out-Json (@{ hasPassword = (Test-HasPassword); on = $script:secOn; unlocked = (Test-Unlocked); files = $n })) 'application/json'; return
+      }
+      Send-Text $stream 200 (Out-Json (@{ hasPassword = (Test-HasPassword); on = $script:secOn; unlocked = (Test-Unlocked); keyOk = [bool]$script:dek })) 'application/json'
     }
-    '/backups' { Send-Text $stream 200 (Out-Json (@{ list = @(Get-Backups); last = $script:backupState; folder = $filesDir })) 'application/json' }
-    '/restore' {
-      $s = Restore-Backup ([string]$r.query['kind']) ([string]$r.query['name'])
+    '/bkstart' { Send-Text $stream 200 (Out-Json (@{ name = (Start-Backup ([string]$r.query['kind'])) })) 'application/json' }
+    '/bkput' {
+      $f = [string]$r.query['f']; if ($f -notmatch '^(backup\.json|csv/[a-z_]+\.csv)$') { throw 'Unknown file' }
+      Write-DataFile (Join-Path (Get-BackupDir ([string]$r.query['kind']) ([string]$r.query['name'])) ($f -replace '/', '\')) ($utf8.GetBytes($r.body))
+      Send-Text $stream 200 'Saved'
+    }
+    '/bkpool' { Send-Text $stream 200 (Out-Json (@(Get-ChildItem -LiteralPath $poolDir -File -ErrorAction SilentlyContinue | ForEach-Object { Get-PlainName $_.Name }))) 'application/json' }
+    '/bkimg' {
+      $n = [string]$r.query['n']; if ($n -notmatch '^[0-9a-f]{16,64}\.(jpg|png|webp|gif)$') { throw 'Unknown picture' }
+      $b = [Convert]::FromBase64String($r.body)
+      if (-not (Test-DataFile (Join-Path $poolDir $n))) { Write-DataFile (Join-Path $poolDir $n) $b }
+      if ($r.query['name']) { Write-DataFile (Join-Path (Join-Path (Get-BackupDir ([string]$r.query['kind']) ([string]$r.query['name'])) 'images') $n) $b }
+      Send-Text $stream 200 'Saved'
+    }
+    '/bkend' {
+      $keep = 30; [void][int]::TryParse([string]$r.query['keep'], [ref]$keep)
+      Complete-Backup ([string]$r.query['kind']) ([string]$r.query['name']) $keep
+      Send-Text $stream 200 (Out-Json (@{ at = $script:backupState.at; name = [string]$r.query['name'] })) 'application/json'
+    }
+    '/bkfail' { $script:backupState = @{ at = (Get-NowMs); file = ''; error = [string]$r.body }; Write-Log ('Backup failed: ' + $r.body); Send-Text $stream 200 'Noted' }
+    '/backups' { Send-Text $stream 200 (Out-Json (@{ list = @(Get-Backups); last = $script:backupState; locked = -not (Test-Unlocked) })) 'application/json' }
+    '/bkfile' {
+      Assert-Unlocked
+      $b = Get-BackupFile ([string]$r.query['kind']) ([string]$r.query['name']) ([string]$r.query['f'])
+      if ($r.query['b64']) { Send-Text $stream 200 ([Convert]::ToBase64String($b)) } else { Send-Text $stream 200 ($utf8.GetString($b)) 'text/plain; charset=utf-8' }
+    }
+    '/restoredb' {
+      Assert-Unlocked
+      $s = Restore-Database ([string]$r.query['kind']) ([string]$r.query['name'])
       Send-Text $stream 200 (Out-Json (@{ safety = $s })) 'application/json'
     }
+    '/safety' { Assert-Unlocked; $n = Start-Backup 'auto'; Complete-Backup 'auto' $n 1000; Send-Text $stream 200 (Out-Json (@{ safety = $n })) 'application/json' }
+    '/restorerows' { Assert-Unlocked; Restore-Rows $r.body; Send-Text $stream 200 'Restored' }
+    '/restorefolders' { Assert-Unlocked; Restore-CustomerFolders ([string]$r.query['kind']) ([string]$r.query['name']); Send-Text $stream 200 'Restored' }
+    '/bkimport' {
+      Assert-Unlocked
+      $n = [string]$r.query['name']; Test-BackupName $n
+      $f = [string]$r.query['f']; if ($f -notmatch '^(backup\.json|csv/[a-z_]+\.csv|images/[0-9a-f]{16,64}\.(jpg|png|webp|gif))$') { throw 'Unknown file' }
+      Write-DataFile (Join-Path (Join-Path $importDir $n) ($f -replace '/', '\')) ([Convert]::FromBase64String($r.body))
+      Send-Text $stream 200 'Saved'
+    }
+    '/bkdecrypt' {
+      $d = $json.DeserializeObject($r.body); $ki = $json.DeserializeObject([string]$d['keyinfo'])
+      $dek = Get-DekFromPassword ([string]$d['pw']) $ki; if (-not $dek) { Send-Text $stream 403 'The backup password is wrong.'; return }
+      Send-Text $stream 200 ([Convert]::ToBase64String([Vault]::Dec([Convert]::FromBase64String([string]$d['data']), $dek)))
+    }
+    '/bkexport' {
+      Assert-Unlocked
+      $src = Get-BackupDir ([string]$r.query['kind']) ([string]$r.query['name'])
+      $to = Join-Path $exportDir ([string]$r.query['name']); if (Test-Path -LiteralPath $to) { Remove-Item -LiteralPath $to -Recurse -Force }
+      foreach ($f in Get-ChildItem -LiteralPath $src -Recurse -File) {
+        $rel = $f.FullName.Substring($src.Length + 1); if ($rel -eq 'keyinfo.json' -or $rel -eq 'complete.txt') { continue }
+        $out = Join-Path $to (Get-PlainName $rel); New-Item -ItemType Directory -Force -Path (Split-Path $out) | Out-Null
+        if ($f.Extension -eq '.enc') { [IO.File]::WriteAllBytes($out, [Vault]::Dec([IO.File]::ReadAllBytes($f.FullName), $script:dek)) } else { Copy-Item -LiteralPath $f.FullName -Destination $out }
+      }
+      $pool = Join-Path $to 'images'
+      foreach ($n in @(([regex]'images/([0-9a-f]{16,64}\.(jpg|png|webp|gif))').Matches($utf8.GetString((Get-BackupFile ([string]$r.query['kind']) ([string]$r.query['name']) 'backup.json'))) | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)) {
+        $out = Join-Path $pool $n; if (-not (Test-Path -LiteralPath $out)) { New-Item -ItemType Directory -Force -Path $pool | Out-Null; try { [IO.File]::WriteAllBytes($out, (Read-DataFile (Join-Path $poolDir $n))) } catch { } }
+      }
+      Send-Text $stream 200 (Out-Json (@{ folder = $to })) 'application/json'
+    }
+    '/jobs' {
+      if ($r.method -eq 'POST') { $id = Set-Job $r.body; Send-Text $stream 200 (Out-Json (@{ id = $id })) 'application/json'; return }
+      Send-Text $stream 200 (Out-Json (@(Get-Jobs))) 'application/json'
+    }
+    '/visit' { Add-Visit $r.body; Send-Text $stream 200 'Noted' }
+    '/visits' {
+      $a = 0L; $b = [long]::MaxValue; [void][long]::TryParse([string]$r.query['from'], [ref]$a); $t = 0L; if ([long]::TryParse([string]$r.query['to'], [ref]$t) -and $t -gt 0) { $b = $t }
+      $l = @(foreach ($x in (Invoke-Sql 'SELECT at, cid, via FROM visits WHERE at >= ? AND at < ? ORDER BY at' @($a, $b))) { , @($x[0], $x[1], $x[2]) })
+      Send-Text $stream 200 (Out-Json (@{ list = $l })) 'application/json'
+    }
+    '/xero' {
+      if ($r.method -eq 'POST') { Set-XeroConfig $r.body }
+      Send-Text $stream 200 (Out-Json (Get-XeroStatus)) 'application/json'
+    }
+    '/xero/connect' {
+      $u = Start-XeroConnect
+      if ($env:TP_BR) { Start-Process $u }
+      Send-Text $stream 200 (Out-Json (@{ url = $u })) 'application/json'
+    }
+    '/xero/sync' { Send-Text $stream 200 (Out-Json (@(Sync-Xero $r.body))) 'application/json' }
     '/custfile' {
       $path = Save-CustomerFile ([string]$r.query['id']) ([string]$r.query['name']) ([string]$r.query['f']) ([Convert]::FromBase64String($r.body))
       Send-Text $stream 200 (Out-Json (@{ path = $path.Substring($filesDir.Length + 1) })) 'application/json'
     }
     '/custfiles' {
+      Assert-Unlocked
       $f = Get-CustomerFolder ([string]$r.query['id']) ([string]$r.query['name'])
-      $l = @(Get-ChildItem -LiteralPath $f -File | Sort-Object LastWriteTime -Descending | ForEach-Object { @{ name = $_.Name; size = $_.Length; at = [long]($_.LastWriteTimeUtc - [DateTime]'1970-01-01').TotalMilliseconds } })
+      $l = @(Get-ChildItem -LiteralPath $f -File | Sort-Object LastWriteTime -Descending | ForEach-Object { @{ name = (Get-PlainName $_.Name); enc = ($_.Extension -eq '.enc'); size = $_.Length; at = [long]($_.LastWriteTimeUtc - [DateTime]'1970-01-01').TotalMilliseconds } })
       Send-Text $stream 200 (Out-Json (@{ folder = $f.Substring($filesDir.Length + 1); files = $l })) 'application/json'
     }
     '/smtp' {
       if ($r.method -eq 'POST') { Set-Smtp $r.body }
-      $s = Get-Smtp; $o = @{ hasPass = [bool]$s['pass'] }
-      foreach ($k in @('host', 'port', 'security', 'user', 'from', 'fromName')) { $o[$k] = [string]$s[$k] }
+      $s = Get-Smtp; $o = @{ hasPass = [bool]$s['pass']; hasKey = [bool]$s['resendKey']; ready = [bool](Get-MailConfig) }
+      foreach ($k in @('provider', 'host', 'port', 'security', 'user', 'from', 'fromName', 'replyTo')) { $o[$k] = [string]$s[$k] }
+      if (-not $o['provider']) { $o['provider'] = 'smtp' }
       Send-Text $stream 200 (Out-Json ($o)) 'application/json'
     }
     '/mail' {
-      $s = Get-Smtp
-      if (-not $s['host'] -or -not $s['from']) { Send-Text $stream 409 'Email is not set up. An administrator can set it up in Settings.'; return }
+      $s = Get-MailConfig
+      if (-not $s) { Send-Text $stream 409 'Email is not set up. An administrator can set it up in Settings.'; return }
       $pass = Get-SmtpPass $s; $d = $json.DeserializeObject($r.body)
       if ($d -is [System.Collections.Generic.Dictionary[string, object]]) { $d = @($d) }
       $ids = @(foreach ($m in $d) { Add-Mail $m $s $pass })
@@ -770,9 +1255,10 @@ function Invoke-Request($stream, $r) {
       $u = [string]$r.query['user']; if ($u) { $w += '(user_id = ? OR user_name = ?)'; $a += $u; $a += $u }
       $t = 0L; if ([long]::TryParse([string]$r.query['from'], [ref]$t) -and $t -gt 0) { $w += 'at >= ?'; $a += $t }
       $t = 0L; if ([long]::TryParse([string]$r.query['to'], [ref]$t) -and $t -gt 0) { $w += 'at < ?'; $a += $t }
-      $lim = 500; [void][int]::TryParse([string]$r.query['limit'], [ref]$lim); $lim = [Math]::Min([Math]::Max($lim, 1), 5000)
-      $sql = 'SELECT id, at, ' + ($auditCols -join ', ') + ' FROM audit' + $(if ($w.Count) { ' WHERE ' + ($w -join ' AND ') } else { '' }) + ' ORDER BY id DESC LIMIT ' + $lim
-      $rows = @(foreach ($x in (Invoke-Sql $sql $a)) { $o = @{ id = $x[0]; at = $x[1] }; for ($i = 0; $i -lt $auditCols.Count; $i++) { $o[$auditCols[$i]] = $x[$i + 2] }; $o })
+      $lim = 500; [void][int]::TryParse([string]$r.query['limit'], [ref]$lim); if ($lim -eq 0) { $lim = 100000000 } else { $lim = [Math]::Min([Math]::Max($lim, 1), 5000) }
+      $cols = @($auditCols); if ($r.query['full']) { $cols += @('prev', 'hash') }
+      $sql = 'SELECT id, at, ' + ($cols -join ', ') + ' FROM audit' + $(if ($w.Count) { ' WHERE ' + ($w -join ' AND ') } else { '' }) + ' ORDER BY id DESC LIMIT ' + $lim
+      $rows = @(foreach ($x in (Invoke-Sql $sql $a)) { $o = @{ id = $x[0]; at = $x[1] }; for ($i = 0; $i -lt $cols.Count; $i++) { $o[$cols[$i]] = $x[$i + 2] }; $o })
       Send-Text $stream 200 (Out-Json ($rows)) 'application/json'
     }
     '/auditcheck' { Send-Text $stream 200 (Out-Json ((Test-AuditChain))) 'application/json' }
@@ -784,6 +1270,9 @@ function Invoke-Request($stream, $r) {
       if ([int]::TryParse([string]$r.query['x'], [ref]$x) -and [int]::TryParse([string]$r.query['y'], [ref]$y) -and [int]::TryParse([string]$r.query['w'], [ref]$w) -and [int]::TryParse([string]$r.query['h'], [ref]$hh) -and $w -gt 0) {
         $da = $da + ' --window-position=' + $x + ',' + $y + ' --window-size=' + $w + ',' + $hh
       }
+      if ([WinWin]::Place('Touch POS customer display', $x, $y, $w, $hh) -gt 0) { Send-Text $stream 200 'Shown'; return }
+      if (((Get-NowMs) - $script:dispStarted) -lt 10000) { Send-Text $stream 200 'Opening'; return }
+      $script:dispStarted = Get-NowMs
       Start-Process -FilePath $env:TP_BR -ArgumentList ('--app="' + $env:TP_URL + '?k=' + $key + '#display=follow" ' + $da)
       Send-Text $stream 200 'Opened'
     }
@@ -792,11 +1281,14 @@ function Invoke-Request($stream, $r) {
   }
 }
 
+foreach ($d in @($poolDir, $importDir, $exportDir)) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
+$script:dispStarted = 0
+Initialize-Sec
 Sync-CustomerFolders
 Open-Window $true
 $script:running = $true
 while ($script:running) {
-  if (-not $listener.Pending()) { Start-Sleep -Milliseconds 15; continue }
+  if (-not $listener.Pending()) { Invoke-JobTick; Start-Sleep -Milliseconds 15; continue }
   $client = $listener.AcceptTcpClient()
   try {
     $stream = $client.GetStream()

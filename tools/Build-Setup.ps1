@@ -12,7 +12,7 @@ $installer = [IO.File]::ReadAllText((Join-Path $src 'installer_exe.ps1'))
 if ($installer -notmatch "\`$ver = '([0-9]+\.[0-9]+\.[0-9]+)'") { throw 'Could not find the version ($ver) in installer_exe.ps1' }
 $version = $Matches[1]
 
-$core = @('app\index.html', 'app\lib\desktop-shim.js', 'app\lib\qrcode.min.js', 'app\lib\jszip.min.js', 'app\lib\pdf-lib.min.js', 'icon.ico', 'Start-TouchPOS.cmd', 'Uninstall.cmd', 'uninstall.ps1', 'README.txt')
+$core = @('app\index.html', 'app\lib\desktop-shim.js', 'app\lib\jszip.min.js', 'app\lib\pdf-lib.min.js', 'icon.ico', 'Start-TouchPOS.cmd', 'Uninstall.cmd', 'uninstall.ps1', 'README.txt')
 foreach ($n in $core) { if (-not (Test-Path -LiteralPath (Join-Path $src $n))) { throw "Missing file: src\$n" } }
 
 # Every file in src goes in, except the installer itself and test data kept in src\Data.

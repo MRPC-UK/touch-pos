@@ -9,7 +9,7 @@ Run src\Start-TouchPOS.cmd. Add the word kiosk after it for full screen. If Touc
 It asks you to create the first administrator: your name, an optional email, and a PIN of 4 to 8 digits. Add sales staff afterwards in Admin.
 
 ## Install
-Run the newest installer in dist, for example Setup-TouchPOS-1.7.1.cmd. Older versions stay in dist, so you can go back to one. Windows asks for administrator permission. It installs to Program Files\Touch POS for all users and makes desktop and Start menu shortcuts. Running it again offers update, which keeps your data, or uninstall.
+Run the newest installer in dist, for example Setup-TouchPOS-2.0.0.cmd. Older versions stay in dist, so you can go back to one. Windows asks for administrator permission. It installs to Program Files\Touch POS for all users and makes desktop and Start menu shortcuts. Running it again offers update, which keeps your data, or uninstall.
 
 ## Build the installer
 After changing anything in src, rebuild the installer:
@@ -41,3 +41,9 @@ Receipts, backups and exports are saved to C:\ProgramData\TouchPOS\Files unless 
 - Order amount: on the selling page, Change order amount sets a new total or a percentage discount. Staff can use it only on their own purchases.
 - How each part works: docs\how-it-works.md.
 - Holidays: Admin, Settings, calendar. Choose your region, add your own holidays, and decide open or closed for each.
+
+## New in 2.0.0
+- Charts tab: sales, transactions or check-ins over any range, for all staff.
+- Settings: Email (Resend or SMTP), Scheduled emails, Data password and encryption, Xero.
+- Import and export: Full backup now, Import a backup folder, and Restore from JSON, CSV or the database copy.
+- See docs\how-it-works.md for details.
